@@ -68,6 +68,9 @@ function edd_update_order_status($orderId, $status)
         return false;
     }
     $oldStatus = edd_get_payment_status($orderId);
+    if ($oldStatus === $status || ($status === 'complete' && in_array($oldStatus, array('complete', 'publish'), true))) {
+        return false;
+    }
     $allowed = apply_filters('edd_should_update_payment_status', true, $orderId, $status, $oldStatus);
     $allowed = apply_filters('edd_should_update_order_status', $allowed, $orderId, $status, $oldStatus);
     if (!$allowed) {

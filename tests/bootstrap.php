@@ -101,9 +101,17 @@ class WP_REST_Response
     }
 }
 
-function __($text, $domain = null) { return $text; }
+function __($text, $domain = null) { $GLOBALS['paymos_edd_i18n_calls'][] = array((string) $text, $domain); return $text; }
 function esc_html__($text, $domain = null) { return esc_html($text); }
 function esc_html($text) { return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8'); }
+function esc_attr($text) { return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8'); }
+function esc_url($url) { return (string) $url; }
+function admin_url($path = '') { return 'https://shop.example.com/wp-admin/' . ltrim((string) $path, '/'); }
+function did_action($hook) { return (int) ($GLOBALS['paymos_edd_did_action'][(string) $hook] ?? 0); }
+function wp_create_nonce($action = -1) { return 'nonce-' . (string) $action; }
+function wp_enqueue_script($handle, $src = '', $deps = array(), $ver = false, $inFooter = false) { $GLOBALS['paymos_edd_enqueued_scripts'][(string) $handle] = array('src' => $src, 'deps' => $deps, 'ver' => $ver, 'in_footer' => $inFooter); }
+function wp_localize_script($handle, $objectName, $data) { $GLOBALS['paymos_edd_localized_scripts'][(string) $handle] = array('name' => $objectName, 'data' => $data); }
+function wp_add_inline_script($handle, $data, $position = 'after') { $GLOBALS['paymos_edd_inline_scripts'][(string) $handle][] = array('data' => $data, 'position' => $position); }
 function wp_kses_post($text) { return (string) $text; }
 function wp_json_encode($value) { return json_encode($value); }
 if (!function_exists('add_action')) {
@@ -171,6 +179,8 @@ function edd_insert_payment($paymentData)
     $GLOBALS['paymos_edd_payments'][$id] = $paymentData;
     $GLOBALS['paymos_edd_payments'][$id]['id'] = $id;
     $GLOBALS['paymos_edd_payments'][$id]['status'] = isset($paymentData['status']) ? $paymentData['status'] : 'pending';
+    // Mirror real EDD 3.7.3: edd_insert_payment ignores $paymentData['mode'] and uses edd_is_test_mode().
+    $GLOBALS['paymos_edd_payments'][$id]['mode'] = !empty($GLOBALS['paymos_edd_test_mode']) ? 'test' : 'live';
     return $id;
 }
 
@@ -224,6 +234,30 @@ function assertContainsValue($needle, $haystack, $message)
     }
 }
 
+function paymos_edd_run_php_subprocess(string $code): string
+{
+    $descriptors = array(
+        0 => array('pipe', 'r'),
+        1 => array('pipe', 'w'),
+        2 => array('pipe', 'w'),
+    );
+    $process = proc_open(array(PHP_BINARY), $descriptors, $pipes);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Failed to spawn PHP subprocess.');
+    }
+    fwrite($pipes[0], "<?php\n" . $code);
+    fclose($pipes[0]);
+    $stdout = (string) stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $stderr = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[2]);
+    $exit = proc_close($process);
+    if ($exit !== 0) {
+        throw new RuntimeException('PHP subprocess failed (exit ' . $exit . '): ' . $stderr . $stdout);
+    }
+    return $stdout;
+}
+
 class PaymosEddAjaxExit extends RuntimeException {}
 
 function paymos_edd_reset_test_state()
@@ -255,6 +289,13 @@ function paymos_edd_reset_test_state()
     $GLOBALS['paymos_edd_native_refund_writes'] = array();
     $GLOBALS['paymos_edd_native_notes'] = array();
     $GLOBALS['paymos_edd_refund_form_result'] = null;
+    $GLOBALS['paymos_edd_test_mode'] = false;
+    $GLOBALS['paymos_edd_did_action'] = array('init' => 1);
+    $GLOBALS['paymos_edd_i18n_calls'] = array();
+    $GLOBALS['paymos_edd_enqueued_scripts'] = array();
+    $GLOBALS['paymos_edd_localized_scripts'] = array();
+    $GLOBALS['paymos_edd_inline_scripts'] = array();
+    $GLOBALS['paymos_edd_get_sites_args'] = array();
     $GLOBALS['wpdb'] = new FakeEddWpdb();
     PaymosEasyDigitalDownloads\Config::reset_for_tests();
     PaymosEasyDigitalDownloads\Gateway::set_client_factory_for_tests(null);
@@ -415,7 +456,9 @@ function wp_clear_scheduled_hook($hook) { $GLOBALS['paymos_edd_cleared_cron'][] 
 final class FakeEddWpdb
 {
     public $prefix = 'wp_';
+    public $options = 'wp_options';
     public $rows = array();
+    public $tables = array();
     public $locks = array();
     public $connection = '41';
     public $fail = false;
@@ -426,10 +469,19 @@ final class FakeEddWpdb
     public function prepare($query, ...$args) { return serialize(array($query, $args)); }
     private function unpack($query) { return unserialize($query); }
     public function get_charset_collate() { return ''; }
+    public function esc_like($value) { return addcslashes((string) $value, '_%\\'); }
     public function get_var($prepared)
     {
         list($sql, $args) = $this->unpack($prepared);
         if ($this->fail) { return null; }
+        if (strpos($sql, 'SHOW TABLES LIKE') === 0) {
+            $table = str_replace(array('\\_', '\\%', '\\\\'), array('_', '%', '\\'), (string) $args[0]);
+            return array_key_exists($table, $this->tables) ? $table : null;
+        }
+        if (strpos($sql, 'SELECT COUNT(*) FROM') === 0) {
+            $table = (string) $args[0];
+            return array_key_exists($table, $this->tables) ? (string) $this->tables[$table] : null;
+        }
         if (strpos($sql, 'GET_LOCK(') !== false) {
             if (isset($this->locks[$args[0]])) { return '0'; }
             $this->locks[$args[0]] = $this->connection;
@@ -454,13 +506,29 @@ final class FakeEddWpdb
         list($sql, $a) = $this->unpack($prepared);
         $this->queries[] = array($sql, $a);
         if ($this->fail) { return false; }
-        if (strpos($sql, 'DROP TABLE') === 0) { $GLOBALS['paymos_edd_dropped_tables'][] = $a[0]; return 0; }
+        if (strpos($sql, 'DROP TABLE') === 0) {
+            $GLOBALS['paymos_edd_dropped_tables'][] = $a[0];
+            unset($this->tables[$a[0]]);
+            return 0;
+        }
         if (strpos($sql, 'CREATE TABLE') === 0 || strpos($sql, 'ALTER TABLE') === 0) { return 0; }
         if (strpos($sql, 'INSERT IGNORE') === 0) {
             if ($this->beforeInsert !== null) { $callback = $this->beforeInsert; $this->beforeInsert = null; $callback($this, $a); }
             if (isset($this->rows[$a[1]])) { return 0; }
             $this->rows[$a[1]] = array('event_hash'=>$a[1], 'event_id'=>$a[2], 'owner_token'=>$a[3], 'status'=>$a[4], 'expires_at'=>$a[5], 'created_at'=>$a[6], 'updated_at'=>$a[7]);
             return 1;
+        }
+        if (strpos($sql, 'DELETE FROM') === 0 && strpos($sql, 'option_name LIKE') !== false) {
+            $pattern = rtrim((string) $a[1], '%');
+            $prefix = str_replace(array('\\_', '\\%', '\\\\'), array('_', '%', '\\'), $pattern);
+            $deleted = 0;
+            foreach (array_keys($GLOBALS['paymos_edd_options']) as $optName) {
+                if (strncmp($optName, $prefix, strlen($prefix)) === 0) {
+                    unset($GLOBALS['paymos_edd_options'][$optName]);
+                    $deleted++;
+                }
+            }
+            return $deleted;
         }
         if (strpos($sql, 'DELETE FROM') === 0 && strpos($sql, 'LIMIT 100') !== false) {
             $count = 0;
@@ -490,13 +558,14 @@ final class FakeEddWpdb
 $GLOBALS['wpdb'] = new FakeEddWpdb();
 
 function is_multisite() { return !empty($GLOBALS['paymos_edd_multisite']); }
-function get_sites($args) { return array_slice(array(1,2), $args['offset'], $args['number']); }
+function get_sites($args) { $GLOBALS['paymos_edd_get_sites_args'][] = $args; return array_slice(array(1,2), $args['offset'], $args['number']); }
 function switch_to_blog($id) {
     $GLOBALS['paymos_edd_blogs'][$GLOBALS['paymos_edd_blog_id']] = $GLOBALS['paymos_edd_options'];
     $GLOBALS['paymos_edd_blog_stack'][] = $GLOBALS['paymos_edd_blog_id'];
     $GLOBALS['paymos_edd_blog_id'] = $id;
     $GLOBALS['paymos_edd_options'] = $GLOBALS['paymos_edd_blogs'][$id];
     $GLOBALS['wpdb']->prefix = $id === 1 ? 'wp_' : 'wp_'.$id.'_';
+    $GLOBALS['wpdb']->options = $GLOBALS['wpdb']->prefix . 'options';
 }
 function restore_current_blog() {
     $current = $GLOBALS['paymos_edd_blog_id'];
@@ -505,6 +574,7 @@ function restore_current_blog() {
     $GLOBALS['paymos_edd_blog_id'] = $previous;
     $GLOBALS['paymos_edd_options'] = $GLOBALS['paymos_edd_blogs'][$previous];
     $GLOBALS['wpdb']->prefix = $previous === 1 ? 'wp_' : 'wp_'.$previous.'_';
+    $GLOBALS['wpdb']->options = $GLOBALS['wpdb']->prefix . 'options';
 }
 
 function EDD() { return (object) array('session'=>new FakeEddSession()); }

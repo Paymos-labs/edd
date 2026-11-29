@@ -92,7 +92,9 @@ final class StorefrontHooks
      */
     public static function plugin_action_links($actions)
     {
-        $url = admin_url('admin.php?page=edd-settings&tab=gateways&section=paymos');
+        $url = function_exists('edd_get_admin_url')
+            ? edd_get_admin_url(array('page' => 'edd-settings', 'tab' => 'gateways', 'section' => 'paymos'))
+            : admin_url('edit.php?post_type=download&page=edd-settings&tab=gateways&section=paymos');
         $link = '<a href="' . esc_url($url) . '">' . esc_html__('Settings', 'paymos-easy-digital-downloads') . '</a>';
         array_unshift($actions, $link);
 

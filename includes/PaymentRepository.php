@@ -81,8 +81,11 @@ final class PaymentRepository
         if (!function_exists('edd_update_payment_status')) {
             throw new \RuntimeException('EDD payment status API is unavailable.');
         }
+        $expected = $status === 'complete' ? array('complete', 'publish', 'edd_complete') : array(strtolower((string) $status));
+        if (in_array(self::status($paymentId), $expected, true)) {
+            return;
+        }
         $result = edd_update_payment_status((int) $paymentId, (string) $status);
-        $expected = $status === 'complete' ? array('complete', 'publish', 'edd_complete') : array((string) $status);
         if ($result === false || !in_array(self::status($paymentId), $expected, true)) {
             throw new \RuntimeException('EDD payment status could not be saved.');
         }

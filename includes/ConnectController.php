@@ -23,9 +23,19 @@ final class ConnectController
         add_action('admin_enqueue_scripts', array(__CLASS__, 'enqueue_assets'));
     }
 
-    public static function enqueue_assets()
+    public static function enqueue_assets($hookSuffix = '')
     {
         if (!current_user_can('manage_shop_settings')) {
+            return;
+        }
+        if ((string) $hookSuffix !== 'download_page_edd-settings') {
+            return;
+        }
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin settings tab/section check to scope script enqueueing.
+        $tab = isset($_GET['tab']) && is_scalar($_GET['tab']) ? sanitize_key(wp_unslash((string) $_GET['tab'])) : '';
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin settings tab/section check to scope script enqueueing.
+        $section = isset($_GET['section']) && is_scalar($_GET['section']) ? sanitize_key(wp_unslash((string) $_GET['section'])) : '';
+        if ($tab !== 'gateways' || $section !== 'paymos') {
             return;
         }
         wp_enqueue_script(
@@ -192,6 +202,8 @@ final class ConnectController
      */
     private static function settingsUrl()
     {
-        return (string) admin_url('admin.php?page=edd-settings&tab=gateways&section=paymos');
+        return (string) (function_exists('edd_get_admin_url')
+            ? edd_get_admin_url(array('page' => 'edd-settings', 'tab' => 'gateways', 'section' => 'paymos'))
+            : admin_url('edit.php?post_type=download&page=edd-settings&tab=gateways&section=paymos'));
     }
 }

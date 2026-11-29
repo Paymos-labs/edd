@@ -610,7 +610,7 @@ function edd_refund_fault_harness()
     list(, $store, $inner) = edd_refund_harness();
     $fault = new EddRefundFaultTransport($inner);
     $client = new \Paymos\Client(new \Paymos\ClientConfig('pk_test', 'sk_test', 'https://api.paymos.test', 30), $fault);
-    $config = array('api_key' => 'pk_test', 'project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1, 'refunds_enabled' => false);
+    $config = array('api_key' => 'pk_test', 'api_secret' => 'sk_test', 'project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1, 'refunds_enabled' => false);
     $adapter = new \PaymosEasyDigitalDownloads\RefundAdapter(
         $store,
         static function () use ($client) { return $client; },
@@ -625,7 +625,9 @@ function test_edd_refund_preflight_transient_failures_return_retry_and_reject_be
         list($adapter, $store, $inner, $fault) = edd_refund_fault_harness();
         $draftMethod = new \ReflectionMethod($adapter, 'draft');
         if (\PHP_VERSION_ID < 80100) {
-            $draftMethod->setAccessible(true);
+            if (PHP_VERSION_ID < 80100) {
+                $draftMethod->setAccessible(true);
+            }
         }
         $draft = $store->withPaymentLock('100', static function () use ($adapter, $store, $draftMethod) {
             return $draftMethod->invoke($adapter, $store->loadOrder());
@@ -678,7 +680,9 @@ function test_edd_refund_preflight_deterministic_api_errors_and_completed_overpa
         list($adapter, $store, $inner, $fault) = edd_refund_fault_harness();
         $draftMethod = new \ReflectionMethod($adapter, 'draft');
         if (\PHP_VERSION_ID < 80100) {
-            $draftMethod->setAccessible(true);
+            if (PHP_VERSION_ID < 80100) {
+                $draftMethod->setAccessible(true);
+            }
         }
         $draft = $store->withPaymentLock('100', static function () use ($adapter, $store, $draftMethod) {
             return $draftMethod->invoke($adapter, $store->loadOrder());
@@ -721,4 +725,375 @@ function test_edd_refund_preflight_deterministic_api_errors_and_completed_overpa
         $adapter->request('100', 'overpayment', 'edd_over_second_02');
     }, 'refund_server_not_eligible');
     assertSameValue($postsBefore, count(edd_refund_posts($transport)), 'Repeat overpayment request is blocked before POST when refund_summary is omitted.');
+}
+
+function test_edd_refund_native_ajax_accepts_token_from_form_data_fallback()
+{
+    $original = $_POST;
+    try {
+        list($adapter, $store, $transport) = edd_refund_harness();
+        $_POST = array(
+            'order_id' => '100',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'paymos_refund_token' => 'fallback_form_token_1',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '100.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapter);
+        assertSameValue(1, count(edd_refund_posts($transport)), 'Fallback paymos_refund_token inside serialized form data must be accepted.');
+        assertSameValue('created', $GLOBALS['paymos_edd_refund_json']['data']['paymos_refund']['cash_state'], 'Native AJAX returns pending Paymos refund state.');
+
+        // Malformed array token in $_POST must be rejected without falling through to core.
+        list($adapter2, $store2, $transport2) = edd_refund_harness();
+        $_POST = paymos_edd_refund_form_post('100');
+        $_POST['paymos_refund_token'] = array('evil_array_token');
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapter2);
+        assertSameValue(0, count(edd_refund_posts($transport2)), 'Malformed array token must never create cash.');
+        assertSameValue(false, $GLOBALS['paymos_edd_refund_json']['success'], 'Malformed array token must return JSON error.');
+    } finally {
+        $_POST = $original;
+    }
+}
+
+function test_edd_refund_native_form_accepts_untaxed_orders_and_formatted_amounts_while_rejecting_partials()
+{
+    $original = $_POST;
+    try {
+        // 1. Untaxed order: EDD 3.7.3 omits refund_order_item[id][tax] completely.
+        list($adapter, $store, $transport) = edd_refund_harness();
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'untaxed_form_token_01',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '100.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapter);
+        assertSameValue(1, count(edd_refund_posts($transport)), 'Untaxed order without tax input field must succeed.');
+
+        // 2. Formatted US thousands amount "1,000.00" (untaxed) succeeds; partial "999.00" rejected.
+        list($adapterUs, $storeUs, $transportUs) = edd_refund_harness();
+        $itemUs = new EddRefundItem();
+        $itemUs->subtotal = '1000.00';
+        $itemUs->total = '1000.00';
+        $GLOBALS['paymos_edd_payments'][100]['price'] = '1000.00';
+        $GLOBALS['paymos_edd_payments'][100]['items'] = array($itemUs);
+        $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_invoice_amount'] = '1000.00';
+        $transportUsClient = new \Paymos\Client(new \Paymos\ClientConfig('pk_test', 'sk_test', 'https://api.paymos.test', 30), new class($transportUs) implements \Paymos\Http\TransportInterface {
+            public $inner;
+            public function __construct($inner) { $this->inner = $inner; }
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                $res = $this->inner->request($method, $url, $headers, $body, $timeoutSeconds);
+                $data = json_decode($res->body(), true);
+                if (isset($data['order']['amount'])) { $data['order']['amount'] = '1000.00'; }
+                return new \Paymos\Http\HttpResponse($res->statusCode(), json_encode($data), array('content-type' => 'application/json'));
+            }
+        });
+        $usConfig = array('api_key' => 'pk_test', 'api_secret' => 'sk_test', 'project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1);
+        $adapterUs = new \PaymosEasyDigitalDownloads\RefundAdapter($storeUs, static function () use ($transportUsClient) { return $transportUsClient; }, static function () use ($usConfig) { return $usConfig; });
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'formatted_us_partial_1',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '999.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterUs);
+        assertSameValue(0, count(edd_refund_posts($transportUs)), 'Partial US formatted amount must be rejected before HTTP.');
+
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'formatted_us_full_001',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '1,000.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterUs);
+        assertSameValue(1, count(edd_refund_posts($transportUs)), 'Full US formatted amount 1,000.00 must be accepted.');
+
+        // 3. Formatted European comma-decimal amount "19,99" succeeds; partial "19,00" rejected.
+        list(, $storeEu, $transportEu) = edd_refund_harness();
+        $GLOBALS['paymos_edd_options']['edd_settings']['decimal_separator'] = ',';
+        $GLOBALS['paymos_edd_options']['edd_settings']['thousands_separator'] = '.';
+        $itemEu = new EddRefundItem();
+        $itemEu->subtotal = '19.99';
+        $itemEu->total = '19.99';
+        $GLOBALS['paymos_edd_payments'][100]['price'] = '19.99';
+        $GLOBALS['paymos_edd_payments'][100]['items'] = array($itemEu);
+        $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_invoice_amount'] = '19.99';
+        $transportEuClient = new \Paymos\Client(new \Paymos\ClientConfig('pk_test', 'sk_test', 'https://api.paymos.test', 30), new class($transportEu) implements \Paymos\Http\TransportInterface {
+            public $inner;
+            public function __construct($inner) { $this->inner = $inner; }
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                $res = $this->inner->request($method, $url, $headers, $body, $timeoutSeconds);
+                $data = json_decode($res->body(), true);
+                if (isset($data['order']['amount'])) { $data['order']['amount'] = '19.99'; }
+                return new \Paymos\Http\HttpResponse($res->statusCode(), json_encode($data), array('content-type' => 'application/json'));
+            }
+        });
+        $adapterEu = new \PaymosEasyDigitalDownloads\RefundAdapter($storeEu, static function () use ($transportEuClient) { return $transportEuClient; }, static function () use ($usConfig) { return $usConfig; });
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'formatted_eu_partial_1',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '19,00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterEu);
+        assertSameValue(0, count(edd_refund_posts($transportEu)), 'Partial EU formatted amount 19,00 must be rejected.');
+
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'formatted_eu_full_001',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '19,99')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterEu);
+        assertSameValue(1, count(edd_refund_posts($transportEu)), 'Full EU formatted amount 19,99 must be accepted.');
+
+        // 4. Taxed order: omitting tax must be rejected; exact subtotal + tax accepted.
+        list(, $storeTax, $transportTax) = edd_refund_harness();
+        $itemTax = new EddRefundItem();
+        $itemTax->subtotal = '100.00';
+        $itemTax->tax = '8.00';
+        $itemTax->total = '108.00';
+        $GLOBALS['paymos_edd_payments'][100]['price'] = '108.00';
+        $GLOBALS['paymos_edd_payments'][100]['items'] = array($itemTax);
+        $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_invoice_amount'] = '108.00';
+        $transportTaxClient = new \Paymos\Client(new \Paymos\ClientConfig('pk_test', 'sk_test', 'https://api.paymos.test', 30), new class($transportTax) implements \Paymos\Http\TransportInterface {
+            public $inner;
+            public function __construct($inner) { $this->inner = $inner; }
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                $res = $this->inner->request($method, $url, $headers, $body, $timeoutSeconds);
+                $data = json_decode($res->body(), true);
+                if (isset($data['order']['amount'])) { $data['order']['amount'] = '108.00'; }
+                return new \Paymos\Http\HttpResponse($res->statusCode(), json_encode($data), array('content-type' => 'application/json'));
+            }
+        });
+        $adapterTax = new \PaymosEasyDigitalDownloads\RefundAdapter($storeTax, static function () use ($transportTaxClient) { return $transportTaxClient; }, static function () use ($usConfig) { return $usConfig; });
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'taxed_missing_tax_01',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '100.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterTax);
+        assertSameValue(0, count(edd_refund_posts($transportTax)), 'Taxed order omitting tax field must be rejected as partial.');
+
+        $_POST = array(
+            'order_id' => '100',
+            'paymos_refund_token' => 'taxed_full_token_001',
+            'data' => http_build_query(array(
+                'edd_process_refund' => 'test-nonce',
+                'refund_order_item' => array(1 => array('quantity' => '1', 'subtotal' => '100.00', 'tax' => '8.00')),
+            )),
+        );
+        PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax($adapterTax);
+        assertSameValue(1, count(edd_refund_posts($transportTax)), 'Taxed order with exact subtotal and tax must succeed.');
+
+        // 5. EDD 3.3.0-3.6.8 compatibility (no FormParser class) and EDD 3.7.0 (FormParser without verify_nonce).
+        foreach (array('no_form_parser', 'no_verify_nonce') as $mode) {
+            $parserDef = $mode === 'no_verify_nonce'
+                ? 'namespace EDD\\Orders\\Refunds { final class FormParser { public static function parse_order_items($i) { $o = array(); foreach ($i["refund_order_item"] ?? array() as $id => $r) { if (!empty($r["quantity"])) { $o[] = array_merge(array("order_item_id" => (int) $id), $r); } } return $o; } public static function parse_adjustments($i) { return array(); } } }'
+                : '';
+            $script = $parserDef . sprintf(
+                'namespace EDD\\Orders\\Refunds { final class Validator { public $total = 0; public function __construct($o, $items, $adjs) { foreach ($items as $it) { $this->total += (float) $it["subtotal"] + (float) $it["tax"]; } } public function validate_and_calculate_totals() {} } }'
+                . ' namespace {'
+                . ' define("ABSPATH", %s); define("PAYMOS_EDD_PLUGIN_DIR", %s); define("PAYMOS_EDD_PLUGIN_FILE", %s);'
+                . ' require %s . "includes/Autoloader.php"; PaymosEasyDigitalDownloads\Autoloader::register();'
+                . ' spl_autoload_register(static function ($c) { if (strncmp($c, "Paymos\\\\", 7) === 0) { $f = %s . "/php-sdk/src/" . str_replace("\\\\", "/", substr($c, 7)) . ".php"; if (is_file($f)) { require $f; } } });'
+                . ' function wp_verify_nonce($n, $a) { return $n === "good-nonce" && $a === "edd_process_refund"; }'
+                . ' function sanitize_text_field($v) { return trim((string) $v); }'
+                . ' function edd_get_payment_status($id) { return "publish"; }'
+                . ' function edd_get_order_refunds($id) { return array(); }'
+                . ' function edd_sanitize_amount($v) { return str_replace(",", "", $v); }'
+                . ' function edd_get_order($id) { return new class { public $id = 100; public $gateway = "paymos"; public $type = "sale"; public $total = "1000.00"; public $tax = "0"; public function get_items() { return array(new class { public $id = 1; public $tax = "0"; public function get_refundable_amounts() { return array("subtotal" => "1000.00", "tax" => "0"); } }); } public function get_fees() { return array(); } public function get_adjustments() { return array(); } }; }'
+                . ' $ok = PaymosEasyDigitalDownloads\Gateway::refund_input(100, array("edd_process_refund" => "good-nonce", "refund_order_item" => array(1 => array("quantity" => "1", "subtotal" => "1,000.00"))));'
+                . ' $badNonce = ""; try { PaymosEasyDigitalDownloads\Gateway::refund_input(100, array("edd_process_refund" => "bad", "refund_order_item" => array(1 => array("quantity" => "1", "subtotal" => "1,000.00")))); } catch (RuntimeException $e) { $badNonce = $e->getMessage(); }'
+                . ' $partial = ""; try { PaymosEasyDigitalDownloads\Gateway::refund_input(100, array("edd_process_refund" => "good-nonce", "refund_order_item" => array(1 => array("quantity" => "1", "subtotal" => "500.00")))); } catch (RuntimeException $e) { $partial = $e->getMessage(); }'
+                . ' echo json_encode(array("item" => $ok["refund_order_item"]["1"], "bad_nonce" => $badNonce, "partial" => $partial)); }',
+                var_export(__DIR__, true),
+                var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+                var_export(PAYMOS_EDD_PLUGIN_FILE, true),
+                var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+                var_export(dirname(dirname(__DIR__)), true)
+            );
+            $output = paymos_edd_run_php_subprocess($script);
+            $decoded = json_decode($output, true);
+            assertSameValue(array('quantity' => '1', 'subtotal' => '1000.00', 'tax' => '0'), $decoded['item'] ?? null, $mode . ': normalized untaxed formatted item must be returned.');
+            assertSameValue('refund_native_form_invalid', $decoded['bad_nonce'] ?? null, $mode . ': invalid nonce must be rejected.');
+            assertSameValue('refund_partial_draft_rejected', $decoded['partial'] ?? null, $mode . ': partial draft must be rejected.');
+        }
+    } finally {
+        $_POST = $original;
+    }
+}
+
+function test_edd_refund_production_store_defer_uses_short_backoff_for_recoverable_read_unavailable()
+{
+    list($adapter) = edd_refund_harness();
+    $template = $adapter->request('100', 'full', 'defer_backoff_token_1')->toArray();
+    $template = array_replace($template, array('cash_state' => 'not_submitted', 'withdrawal_id' => null,
+        'observation' => null, 'projection_state' => 'none', 'projection' => null, 'effects' => array()));
+    $originalDb = $GLOBALS['wpdb'];
+    $db = new EddRefundDatabase();
+    $GLOBALS['wpdb'] = $db;
+    try {
+        $store = new PaymosEasyDigitalDownloads\RefundIntentStore();
+        $store->withPaymentLock('100', static function () use ($store, $db, $template) {
+            $intent = $store->createIntent(new Paymos\Plugin\RefundIntent($template));
+            $store->recordReadCandidate($intent->operationId(), 'wdl_candidate_backoff', 1);
+            $store->recordState($intent->operationId(), \Paymos\Plugin\RefundStates::REVIEW, \Paymos\Plugin\RefundStates::PROJECTION_NONE, 'refund_read_unavailable');
+
+            $table = \PaymosEasyDigitalDownloads\RefundIntentStore::tableName();
+            foreach (array(60, 120, 300) as $expectedDelay) {
+                $before = time();
+                $store->defer($intent->operationId());
+                $after = time();
+                $nextCheck = (int) $db->rows[$table][$intent->operationId()]['next_check'];
+                assertTrueValue($nextCheck >= $before + $expectedDelay && $nextCheck <= $after + $expectedDelay + 1,
+                    'Recoverable refund_read_unavailable must use ' . $expectedDelay . 's backoff instead of 24h deferral (got ' . ($nextCheck - $before) . 's).');
+            }
+
+            // Exhaust MAX_READ_RETRIES -> switches to 86400s historical deferral.
+            $store->recordReadCandidate($intent->operationId(), 'wdl_candidate_backoff', \Paymos\Plugin\RefundCoordinator::MAX_READ_RETRIES);
+            $beforeExhausted = time();
+            $store->defer($intent->operationId());
+            $nextExhausted = (int) $db->rows[$table][$intent->operationId()]['next_check'];
+            assertTrueValue($nextExhausted >= $beforeExhausted + 86400, 'Exhausted read retries must defer for 24 hours.');
+
+            // Non-recoverable review reason defers for 24 hours immediately.
+            $store->recordReadCandidate($intent->operationId(), 'wdl_candidate_backoff', 1);
+            $store->recordState($intent->operationId(), \Paymos\Plugin\RefundStates::REVIEW, \Paymos\Plugin\RefundStates::NATIVE_REVIEW, 'refund_binding_conflict');
+            $beforeReview = time();
+            $store->defer($intent->operationId());
+            $nextReview = (int) $db->rows[$table][$intent->operationId()]['next_check'];
+            assertTrueValue($nextReview >= $beforeReview + 86400, 'Non-recoverable review state must defer for 24 hours.');
+        });
+    } finally {
+        $GLOBALS['wpdb'] = $originalDb;
+    }
+}
+
+function test_edd_refund_production_store_transaction_rollback_evicts_order_cache()
+{
+    edd_refund_harness();
+    $originalDb = $GLOBALS['wpdb'];
+    $db = new EddRefundDatabase();
+    $GLOBALS['wpdb'] = $db;
+    try {
+        $store = new PaymosEasyDigitalDownloads\RefundIntentStore();
+        $store->withPaymentLock('100', static function () use ($store) {
+            $GLOBALS['paymos_edd_cache_deletes'] = array();
+            $caught = false;
+            try {
+                $store->transaction(static function () {
+                    throw new RuntimeException('simulated_rollback_failure');
+                });
+            } catch (RuntimeException $e) {
+                $caught = $e->getMessage() === 'simulated_rollback_failure';
+            }
+            assertTrueValue($caught, 'Rolled-back transaction must rethrow the original failure.');
+            assertSameValue(
+                array(array(100, 'edd-orders'), array(100, 'edd_order_meta'), array(100, 'legacy-post')),
+                $GLOBALS['paymos_edd_cache_deletes'],
+                'ROLLBACK must evict order/meta caches via PaymentRepository::refresh() to prevent Redis/Memcached cache poisoning.'
+            );
+        });
+    } finally {
+        $GLOBALS['wpdb'] = $originalDb;
+    }
+}
+
+function test_edd_refund_sweep_isolates_environment_failures_and_skips_missing_api_secret()
+{
+    list(, $store, $liveTransport) = edd_refund_harness();
+    // Seed a live order alongside sandbox so live discovery can observe it.
+    $GLOBALS['paymos_edd_payments'][200] = array('id' => 200, 'price' => '100.00', 'currency' => 'USD', 'status' => 'publish', 'gateway' => 'paymos', 'mode' => 'live');
+    $GLOBALS['paymos_edd_payment_meta'][200] = array(
+        '_paymos_invoice_id' => 'inv_live_1',
+        '_paymos_external_order_id' => 'edd_200_live',
+        '_paymos_environment' => 'live',
+        '_paymos_project_id' => 'prj_live',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+        '_paymos_applied_status' => 'paid_over',
+    );
+    $liveWire = array(
+        'withdrawal_id' => 'wdl_live_ext', 'type' => 'refund', 'invoice_id' => 'inv_live_1', 'project_id' => 'prj_live',
+        'mode' => 'overpayment', 'external_order_id' => 'dashboard_live', 'status' => 'completed', 'is_test' => false,
+        'amount' => '20', 'currency' => 'USDT', 'network' => 'tron', 'first_sender' => 'Tlive', 'destination_address' => 'Tlive',
+    );
+    $liveInvoice = array(
+        'invoice_id' => 'inv_live_1', 'project_id' => 'prj_live', 'is_test' => false, 'status' => 'paid_over',
+        'order' => array('external_id' => 'edd_200_live', 'amount' => '100', 'currency' => 'USD'),
+    );
+    $liveClient = new \Paymos\Client(new \Paymos\ClientConfig('pk_live', 'sk_live', 'https://api.paymos.test', 30), new class($liveWire, $liveInvoice) implements \Paymos\Http\TransportInterface {
+        private $wire;
+        private $invoice;
+        public function __construct($wire, $invoice) { $this->wire = $wire; $this->invoice = $invoice; }
+        public function request($method, $url, array $headers, $body, $timeoutSeconds)
+        {
+            $path = (string) parse_url($url, PHP_URL_PATH);
+            if ($path === '/v1/refunds') { return new \Paymos\Http\HttpResponse(200, json_encode(array('items' => array($this->wire), 'next_cursor' => null)), array('content-type' => 'application/json')); }
+            if (strpos($path, '/v1/refunds/') === 0) { return new \Paymos\Http\HttpResponse(200, json_encode($this->wire), array('content-type' => 'application/json')); }
+            return new \Paymos\Http\HttpResponse(200, json_encode($this->invoice), array('content-type' => 'application/json'));
+        }
+    });
+    $configs = array(
+        'sandbox' => array('api_key' => 'pk_test', 'api_secret' => 'sk_test', 'project_id' => 'prj_123'),
+        'live' => array('api_key' => 'pk_live', 'api_secret' => 'sk_live', 'project_id' => 'prj_live'),
+    );
+    $adapter = new \PaymosEasyDigitalDownloads\RefundAdapter(
+        $store,
+        static function ($env) use ($liveClient) {
+            if ($env === 'sandbox') { throw new RuntimeException('sandbox_network_outage'); }
+            return $liveClient;
+        },
+        static function ($env) use ($configs) { return $configs[$env] ?? array(); }
+    );
+    $adapter->sweep();
+    assertTrueValue(isset($store->externals['wdl_live_ext']), 'A sandbox discovery exception must never starve live refund discovery.');
+
+    // Missing api_secret skips environment cleanly without calling clientFactory.
+    $clientCalls = array();
+    $skipAdapter = new \PaymosEasyDigitalDownloads\RefundAdapter(
+        $store,
+        static function ($env) use (&$clientCalls, $liveClient) { $clientCalls[] = $env; return $liveClient; },
+        static function ($env) {
+            return $env === 'sandbox'
+                ? array('api_key' => 'pk_test', 'project_id' => 'prj_123') // missing api_secret!
+                : array();
+        }
+    );
+    $skipAdapter->sweep();
+    assertSameValue(array(), $clientCalls, 'Environment missing api_secret must be skipped before creating an API client.');
+}
+
+function test_edd_refund_panel_renders_external_observations()
+{
+    list($adapter, $store, $transport) = edd_refund_harness();
+    $wire = edd_refund_wire('wdl_panel_ext_full', 'full', 'dashboard_refund', 'completed');
+    $transport->refunds['wdl_panel_ext_full'] = $wire;
+    $adapter->callback($wire, 'sandbox');
+
+    ob_start();
+    PaymosEasyDigitalDownloads\RefundAdapter::panel(100, $adapter);
+    $html = (string) ob_get_clean();
+
+    assertContainsValue('Refund from Paymos dashboard/API', $html, 'Panel must label external dashboard/API refunds.');
+    assertContainsValue('This refund needs manual review.', $html, 'Panel must explain why external full refunds block new refund buttons.');
+    assertContainsValue('120 USDT/tron', $html, 'Panel must display observed external refund amount and asset.');
 }

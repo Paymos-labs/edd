@@ -4,12 +4,11 @@ declare(strict_types=1);
 
 namespace PaymosEasyDigitalDownloads;
 
-use Paymos\Client;
-use Paymos\ClientConfig;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
+use Paymos\Http\RequestDeadline;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
@@ -34,6 +33,11 @@ final class WebhookController
 
     public static function handle(\WP_REST_Request $request, ?RefundAdapter $refunds = null)
     {
+        if (!function_exists('edd_get_order')) {
+            Logger::error('Paymos webhook received while Easy Digital Downloads is unavailable.');
+            return new \WP_REST_Response(array('error' => 'edd_unavailable'), 503);
+        }
+
         $secrets = Config::webhook_secrets();
         if (count($secrets) === 0) {
             Logger::error('Paymos webhook received but webhook secrets are not configured.');
@@ -44,7 +48,7 @@ final class WebhookController
 
         try {
             $verified = (new MultiEnvironmentWebhookVerifier($secrets, $eventStore))
-                ->process($request->get_header('x-webhook-signature'), $request->get_body());
+                ->process($request->get_header('x-webhook-signature'), (string) $request->get_body());
             $environment = $verified->environment();
             $event = $verified->event();
 
@@ -70,7 +74,11 @@ final class WebhookController
             // Not a duplicate: a 2xx would mark it delivered even if that delivery
             // then fails. 409 makes the server retry; the lock is not ours to drop.
             Logger::info('Paymos webhook is still being processed by another delivery.');
-            $eventStore->release();
+            try {
+                $eventStore->release();
+            } catch (\Throwable $releaseError) {
+                Logger::error('Paymos event reservation could not be released: ' . $releaseError->getMessage());
+            }
             return new \WP_REST_Response(array('error' => 'in_progress'), 409);
         } catch (SignatureMismatchException $e) {
             Logger::error('Paymos webhook signature mismatch.');
@@ -106,6 +114,7 @@ final class WebhookController
         if (!$lock->acquire()) {
             throw new EventInProgressException('Paymos payment is already being processed.');
         }
+        $deadline = RequestDeadline::fromNow(ClientFactory::WEBHOOK_BUDGET_SECONDS);
         try {
             $lock->assertOwned();
             PaymentRepository::refresh($paymentId);
@@ -117,15 +126,15 @@ final class WebhookController
                 $binding = PaymentRepository::historicalInvoiceBinding($paymentId, $event->invoiceId());
                 if (($binding['environment'] ?? '') !== $environment
                     || ($binding['external_order_id'] ?? '') !== $event->externalOrderId()
-                    || !(new InvoiceReverseVerifier(self::client($environment)))->verify($event, $binding)->isVerified()) {
+                    || !(new InvoiceReverseVerifier(self::client($environment, $deadline)))->verify($event, $binding)->isVerified()) {
                     throw new \RuntimeException('Paymos historical invoice verification failed.');
                 }
                 $lock->assertOwned();
                 (new PaymentMapper())->apply($paymentId, $event->toArray(), $lock);
                 return;
             }
-            self::assertPaymentMatchesEvent($paymentId, $event, $environment, $lock);
-            self::reverseVerifyTerminalEvent($event, $paymentId, $environment);
+            self::assertPaymentMatchesEvent($paymentId, $event, $environment, $lock, $deadline);
+            self::reverseVerifyTerminalEvent($event, $paymentId, $environment, $deadline);
             $lock->assertOwned();
             (new PaymentMapper())->apply($paymentId, $event->toArray(), $lock);
         } finally {
@@ -133,7 +142,7 @@ final class WebhookController
         }
     }
 
-    private static function assertPaymentMatchesEvent($paymentId, WebhookEvent $event, $environment, WordPressOrderLock $lock)
+    private static function assertPaymentMatchesEvent($paymentId, WebhookEvent $event, $environment, WordPressOrderLock $lock, $deadline = null)
     {
         $paymentEnvironment = PaymentRepository::getMeta($paymentId, '_paymos_environment');
         if ($paymentEnvironment === '' || $paymentEnvironment !== (string) $environment) {
@@ -166,7 +175,7 @@ final class WebhookController
             if ($products !== null) {
                 $payload['products'] = $products;
             }
-            $invoice = self::client($environment)->invoices()->create($payload);
+            $invoice = self::client($environment, $deadline)->invoices()->create($payload);
             $invoiceId = isset($invoice['invoice_id']) && is_string($invoice['invoice_id']) ? $invoice['invoice_id'] : '';
             $lock->assertOwned();
             if ($invoiceId !== '' && $invoiceId === $event->invoiceId()) {
@@ -195,13 +204,13 @@ final class WebhookController
         }
     }
 
-    private static function reverseVerifyTerminalEvent(WebhookEvent $event, $paymentId, $environment)
+    private static function reverseVerifyTerminalEvent(WebhookEvent $event, $paymentId, $environment, $deadline = null)
     {
         if (!self::requiresReverseVerify($event)) {
             return;
         }
 
-        $result = (new InvoiceReverseVerifier(self::client($environment)))->verify($event, array(
+        $result = (new InvoiceReverseVerifier(self::client($environment, $deadline)))->verify($event, array(
             'invoice_id' => PaymentRepository::getMeta($paymentId, '_paymos_invoice_id'),
             'project_id' => PaymentRepository::getMeta($paymentId, '_paymos_project_id'),
             'external_order_id' => PaymentRepository::getMeta($paymentId, '_paymos_external_order_id'),
@@ -227,10 +236,10 @@ final class WebhookController
         ), true);
     }
 
-    private static function client($environment)
+    private static function client($environment, $deadline = null)
     {
         if (self::$clientFactory !== null) {
-            return call_user_func(self::$clientFactory, $environment);
+            return call_user_func(self::$clientFactory, $environment, $deadline);
         }
 
         $config = Config::environment_config($environment);
@@ -241,12 +250,7 @@ final class WebhookController
             }
         }
 
-        return new Client(new ClientConfig(
-            (string) $config['api_key'],
-            (string) $config['api_secret'],
-            (string) $config['base_url'],
-            30
-        ));
+        return ClientFactory::createForWebhook($config, $deadline);
     }
 
     public static function set_client_factory_for_tests($factory)

@@ -17,7 +17,7 @@ final class RefundGuard
 
     public static function should_process_refund($allowed, $orderId)
     {
-        if (edd_get_payment_gateway((int) $orderId) !== Gateway::ID) { return $allowed; }
+        if (!function_exists('edd_get_payment_gateway') || edd_get_payment_gateway((int) $orderId) !== Gateway::ID) { return $allowed; }
         return RefundAdapter::isFinalizing($orderId) ? $allowed : false;
     }
 

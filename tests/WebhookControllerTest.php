@@ -355,3 +355,109 @@ function test_edd_webhook_pending_intent_ignores_legacy_missing_or_corrupt_produ
         assertSameValue(false, array_key_exists('products', $recoveredPayload), $case . ': must fall back to amount-only without sending unvalidated/missing products.');
     }
 }
+
+function test_edd_webhook_default_client_uses_client_factory_with_webhook_budget_and_timeout()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_seed_payment();
+    $GLOBALS['paymos_edd_http_requests'] = array();
+    $event = paymos_edd_invoice_event('evt_wp_webhook_factory', 'invoice.paid', 'paid');
+    $invoice = paymos_edd_api_invoice($event);
+    $GLOBALS['paymos_edd_remote_handler'] = static function ($url, $args) use ($invoice) {
+        return array(
+            'response' => array('code' => 200),
+            'headers' => array('content-type' => 'application/json'),
+            'body' => json_encode($invoice),
+        );
+    };
+
+    $response = paymos_edd_deliver($event);
+    assertSameValue(200, $response->get_status(), 'Webhook reverse verification succeeds through ClientFactory::createForWebhook.');
+    assertSameValue(1, count($GLOBALS['paymos_edd_http_requests']), 'Reverse verify routes through WordPressTransport.');
+    assertTrueValue(
+        (float) $GLOBALS['paymos_edd_http_requests'][0][1]['timeout'] <= (float) PaymosEasyDigitalDownloads\ClientFactory::WEBHOOK_ATTEMPT_TIMEOUT_SECONDS,
+        'Webhook reverse verification uses callback-bounded <= 4s attempt timeout.'
+    );
+    assertSameValue('publish', edd_get_payment_status(100), 'Verified order completes.');
+}
+
+function test_edd_webhook_in_progress_still_returns_409_when_event_release_throws()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_seed_payment();
+    // Hold the order mutex so WebhookController throws EventInProgressException AFTER acquiring its own event reservation.
+    $orderLock = new Paymos\Plugin\WordPressOrderLock('paymos-edd', 100);
+    assertTrueValue($orderLock->acquire(), 'Test holds order mutex.');
+    // Sabotage DB after event remember so $eventStore->release() fails inside catch (EventInProgressException).
+    $originalDb = $GLOBALS['wpdb'];
+    $proxy = new class($originalDb) {
+        private $inner;
+        public $prefix = 'wp_';
+        public $options = 'wp_options';
+        public $last_error = '';
+        public function __construct($inner) { $this->inner = $inner; }
+        public function prepare($query, ...$args) { return $this->inner->prepare($query, ...$args); }
+        public function get_charset_collate() { return ''; }
+        public function get_row($q, $m = null) { return $this->inner->get_row($q, $m); }
+        public function get_var($q) { return $this->inner->get_var($q); }
+        public function query($q)
+        {
+            list($sql) = unserialize($q);
+            if (strpos($sql, 'DELETE FROM') === 0 && strpos($sql, 'owner_token') !== false) {
+                return false; // Force EventStorageException inside release().
+            }
+            return $this->inner->query($q);
+        }
+    };
+    $GLOBALS['wpdb'] = $proxy;
+    try {
+        $event = paymos_edd_invoice_event('evt_release_fail_409', 'invoice.paid', 'paid');
+        $response = paymos_edd_deliver($event);
+        assertSameValue(409, $response->get_status(), 'Release failure inside EventInProgressException must still return 409 instead of 500/fatal.');
+    } finally {
+        $GLOBALS['wpdb'] = $originalDb;
+        $orderLock->release();
+    }
+}
+
+function test_edd_guards_handle_missing_edd_functions_gracefully()
+{
+    $script = sprintf(
+        'define("ABSPATH", %s); define("PAYMOS_EDD_PLUGIN_DIR", %s); define("PAYMOS_EDD_PLUGIN_FILE", %s);'
+        . ' require %s . "includes/Autoloader.php";'
+        . ' spl_autoload_register(static function ($class) {'
+        . '   $sdkPrefix = "Paymos\\\\";'
+        . '   if (strncmp($class, $sdkPrefix, strlen($sdkPrefix)) === 0) {'
+        . '     $rel = str_replace("\\\\", "/", substr($class, strlen($sdkPrefix)));'
+        . '     $f = %s . "/php-sdk/src/" . $rel . ".php"; if (is_file($f)) { require $f; }'
+        . '   }'
+        . ' });'
+        . ' PaymosEasyDigitalDownloads\Autoloader::register();'
+        . ' class WP_REST_Request { public function get_body() { return "{}"; } public function get_header($n) { return ""; } }'
+        . ' class WP_REST_Response { public $data; public $status; public function __construct($d, $s = 200) { $this->data = $d; $this->status = $s; } public function get_status() { return $this->status; } }'
+        . ' function get_option($k, $d = false) { return $d; } function wp_unslash($v) { return $v; } function sanitize_text_field($v) { return trim((string) $v); }'
+        . ' $resp = PaymosEasyDigitalDownloads\WebhookController::handle(new WP_REST_Request());'
+        . ' $guard = PaymosEasyDigitalDownloads\RefundGuard::should_process_refund(true, 100);'
+        . ' PaymosEasyDigitalDownloads\RefundAdapter::run();'
+        . ' $_POST = array("order_id" => "100", "paymos_refund_token" => "tok_1234567890123456");'
+        . ' PaymosEasyDigitalDownloads\RefundAdapter::nativeAjax();'
+        . ' $refundInputError = "";'
+        . ' try { PaymosEasyDigitalDownloads\Gateway::refund_input(100, array()); } catch (RuntimeException $e) { $refundInputError = $e->getMessage(); }'
+        . ' $store = new class extends PaymosEasyDigitalDownloads\RefundIntentStore { public function assertOwned() {} };'
+        . ' $rp = new ReflectionProperty(PaymosEasyDigitalDownloads\RefundIntentStore::class, "paymentKey"); if (PHP_VERSION_ID < 80100) { $rp->setAccessible(true); } $rp->setValue($store, "100");'
+        . ' $loaded = $store->loadOrder();'
+        . ' echo json_encode(array("status" => $resp->get_status(), "error" => $resp->data["error"] ?? null, "guard" => $guard, "refund_input" => $refundInputError, "load_order" => $loaded));',
+        var_export(__DIR__, true),
+        var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+        var_export(PAYMOS_EDD_PLUGIN_FILE, true),
+        var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+        var_export(dirname(dirname(__DIR__)), true)
+    );
+    $output = paymos_edd_run_php_subprocess($script);
+    $decoded = json_decode($output, true);
+    assertSameValue(503, $decoded['status'] ?? null, 'WebhookController must return HTTP 503 when EDD is unavailable.');
+    assertSameValue('edd_unavailable', $decoded['error'] ?? null, 'WebhookController must report edd_unavailable.');
+    assertSameValue(true, $decoded['guard'] ?? null, 'RefundGuard must pass through without fatal when EDD is inactive.');
+    assertSameValue('refund_native_form_invalid', $decoded['refund_input'] ?? null, 'Gateway::refund_input must throw RuntimeException rather than fatal when EDD is inactive.');
+    assertSameValue(false, $decoded['load_order'] ?? null, 'RefundIntentStore::loadOrder must return false when edd_get_order is unavailable.');
+}

@@ -45,6 +45,63 @@
                     if (!status.text()) { status.text(data && data.message ? data.message : labels.request_failed); }
                 });
         }
+        if (typeof window.fetch === 'function') {
+            var originalFetch = window.fetch;
+            window.fetch = function (resource, init) {
+                var body = init && init.body;
+                var FormDataCtor = typeof window.FormData === 'function' ? window.FormData : (typeof FormData === 'function' ? FormData : null);
+                var isRefundForm = FormDataCtor !== null && body instanceof FormDataCtor
+                    && body.get('action') === 'edd_process_refund_form'
+                    && String(body.get('order_id') || '') === String(state.order_id);
+                if (!isRefundForm) {
+                    return originalFetch.apply(window, arguments);
+                }
+                if (!body.has('paymos_refund_token')) {
+                    body.append('paymos_refund_token', state.tokens.full);
+                }
+                return originalFetch.apply(window, arguments).then(function (response) {
+                    if (!response || typeof response.clone !== 'function') {
+                        return response;
+                    }
+                    return response.clone().json().then(function (json) {
+                        if (!json || typeof json !== 'object') {
+                            return response;
+                        }
+                        var data = json.data;
+                        if (data && typeof data === 'object' && data.paymos_refund) {
+                            if (typeof data.message === 'string') {
+                                status.text(data.message);
+                            }
+                            window.location.reload();
+                        }
+                        if (json.success === false && data && typeof data === 'object' && typeof data.message === 'string') {
+                            status.text(data.message);
+                            var payload = JSON.stringify({ success: false, data: data.message });
+                            var statusCode = typeof response.status === 'number' && response.status >= 200 && response.status <= 599 ? response.status : 200;
+                            var ResponseCtor = typeof window.Response === 'function' ? window.Response : (typeof Response === 'function' ? Response : null);
+                            if (ResponseCtor !== null) {
+                                return new ResponseCtor(payload, {
+                                    status: statusCode,
+                                    statusText: response.statusText || '',
+                                    headers: { 'Content-Type': 'application/json' }
+                                });
+                            }
+                            return {
+                                ok: Boolean(response.ok),
+                                status: statusCode,
+                                statusText: response.statusText || '',
+                                headers: response.headers,
+                                json: function () { return Promise.resolve({ success: false, data: data.message }); },
+                                text: function () { return Promise.resolve(payload); }
+                            };
+                        }
+                        return response;
+                    }, function () {
+                        return response;
+                    });
+                });
+            };
+        }
         $.ajaxPrefilter(function (options) {
             if (typeof options.data !== 'string') { return; }
             var data = new URLSearchParams(options.data);

@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace PaymosEasyDigitalDownloads;
 
-use Paymos\Client;
-use Paymos\ClientConfig;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\CredentialSet;
 use Paymos\Plugin\EffectClaim;
@@ -398,23 +396,30 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         // One bounded page per connection; keep rotating past bad mappings, then repeat history.
         foreach (array('sandbox', 'live') as $environment) {
-            $config = call_user_func($this->configProvider, $environment);
-            if (empty($config['api_key']) || empty($config['project_id'])) { continue; }
-            $option = 'paymos_edd_refund_discovery_' . hash('sha256', $environment . ':' . $config['project_id'] . ':' . $config['api_key']);
-            $cursor = get_option($option, null);
-            $page = RefundDiscovery::page($this->client($environment), $environment, is_string($cursor) ? $cursor : null, function ($wire) use ($config, $environment) {
-                if (($wire['project_id'] ?? '') !== $config['project_id']) { return false; }
-                if (count($this->store->allForInvoice($wire['invoice_id'] ?? '', $environment)) === 0) { return false; }
-                $this->callback($wire, $environment);
-                return true;
-            });
-            update_option($option, $page['next_cursor'], false);
-            foreach ($page['errors'] as $id) { Logger::error('Paymos external refund needs another discovery pass.', array('withdrawal_id' => $id)); }
+            try {
+                $config = call_user_func($this->configProvider, $environment);
+                if (empty($config['api_key']) || empty($config['api_secret']) || empty($config['project_id'])) { continue; }
+                $option = 'paymos_edd_refund_discovery_' . hash('sha256', $environment . ':' . $config['project_id'] . ':' . $config['api_key']);
+                $cursor = get_option($option, null);
+                $page = RefundDiscovery::page($this->client($environment), $environment, is_string($cursor) ? $cursor : null, function ($wire) use ($config, $environment) {
+                    if (($wire['project_id'] ?? '') !== $config['project_id']) { return false; }
+                    if (count($this->store->allForInvoice($wire['invoice_id'] ?? '', $environment)) === 0) { return false; }
+                    $this->callback($wire, $environment);
+                    return true;
+                });
+                update_option($option, $page['next_cursor'], false);
+                foreach ($page['errors'] as $id) { Logger::error('Paymos external refund needs another discovery pass.', array('withdrawal_id' => $id)); }
+            } catch (\Throwable $error) {
+                Logger::error('Paymos refund discovery failed: ' . $error->getMessage(), array('environment' => $environment));
+            }
         }
     }
 
     public static function run()
     {
+        if (!function_exists('edd_get_order') || !function_exists('edd_get_order_refunds') || !function_exists('edd_get_payment_gateway')) {
+            return;
+        }
         try { (new self())->sweep(); } catch (\Throwable $error) { Logger::error('Paymos refund sweep failed: ' . $error->getMessage()); }
     }
 
@@ -613,14 +618,23 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     private function assertInput(array $draft, array $input): void
     {
         foreach (array('amount', 'refund_amount') as $field) {
-            if (isset($input[$field]) && !AmountGuard::amountsEqual($input[$field], $draft['amount_decimal'])) { throw new \RuntimeException('refund_partial_draft_rejected'); }
+            if (isset($input[$field]) && !AmountGuard::amountsEqual(Gateway::sanitizeRefundAmount($input[$field]), $draft['amount_decimal'])) {
+                throw new \RuntimeException('refund_partial_draft_rejected');
+            }
         }
         if (isset($input['refund_order_item'])) {
             $items = $input['refund_order_item'];
             if (!is_array($items) || count($items) !== count($draft['items'])) { throw new \RuntimeException('refund_partial_draft_rejected'); }
             foreach ($draft['items'] as $id => $expected) {
+                if (!isset($items[$id]) || !is_array($items[$id])) { throw new \RuntimeException('refund_partial_draft_rejected'); }
                 foreach ($expected as $field => $value) {
-                    if (!isset($items[$id][$field]) || !AmountGuard::amountsEqual($items[$id][$field], $value)) { throw new \RuntimeException('refund_partial_draft_rejected'); }
+                    if ($field === 'tax' && AmountGuard::amountsEqual($value, '0')
+                        && (!array_key_exists('tax', $items[$id]) || $items[$id]['tax'] === null || (is_scalar($items[$id]['tax']) && trim((string) $items[$id]['tax']) === ''))) {
+                        continue;
+                    }
+                    if (!isset($items[$id][$field])) { throw new \RuntimeException('refund_partial_draft_rejected'); }
+                    $actualValue = $field === 'quantity' ? $items[$id][$field] : Gateway::sanitizeRefundAmount($items[$id][$field]);
+                    if (!AmountGuard::amountsEqual($actualValue, $value)) { throw new \RuntimeException('refund_partial_draft_rejected'); }
                 }
             }
         }
@@ -628,9 +642,19 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $actual = $input['refund_order_adjustment'] ?? array();
             if (!is_array($actual) || count($actual) !== count($draft['adjustments'])) { throw new \RuntimeException('refund_partial_adjustment_rejected'); }
             foreach ($draft['adjustments'] as $id => $expected) {
-                if (!isset($actual[$id]['subtotal'], $actual[$id]['tax'])
-                    || !AmountGuard::amountsEqual($actual[$id]['subtotal'], $expected['subtotal'])
-                    || !AmountGuard::amountsEqual($actual[$id]['tax'], $expected['tax'])) { throw new \RuntimeException('refund_partial_adjustment_rejected'); }
+                if (!isset($actual[$id]) || !is_array($actual[$id]) || !isset($actual[$id]['subtotal'])) {
+                    throw new \RuntimeException('refund_partial_adjustment_rejected');
+                }
+                $actualSubtotal = Gateway::sanitizeRefundAmount($actual[$id]['subtotal']);
+                $taxAbsentOrBlank = !array_key_exists('tax', $actual[$id]) || $actual[$id]['tax'] === null
+                    || (is_scalar($actual[$id]['tax']) && trim((string) $actual[$id]['tax']) === '');
+                $actualTax = $taxAbsentOrBlank
+                    ? (AmountGuard::amountsEqual($expected['tax'], '0') ? '0' : '')
+                    : Gateway::sanitizeRefundAmount($actual[$id]['tax']);
+                if (!AmountGuard::amountsEqual($actualSubtotal, $expected['subtotal'])
+                    || !AmountGuard::amountsEqual($actualTax, $expected['tax'])) {
+                    throw new \RuntimeException('refund_partial_adjustment_rejected');
+                }
             }
         }
     }
@@ -716,7 +740,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         if ($this->clientFactory !== null) { return call_user_func($this->clientFactory, $environment); }
         $config = call_user_func($this->configProvider, $environment);
-        return new Client(new ClientConfig((string) $config['api_key'], (string) $config['api_secret'], (string) ($config['base_url'] ?? Config::DEFAULT_BASE_URL), 30));
+        return ClientFactory::create($config);
     }
     private function installationId(): string
     {
@@ -730,15 +754,21 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $id = isset($_POST['order_id']) && is_scalar($_POST['order_id'])
             ? (int) sanitize_text_field(wp_unslash((string) $_POST['order_id'])) : 0;
-        if ($id < 1 || edd_get_payment_gateway($id) !== Gateway::ID) { return; }
+        if ($id < 1 || !function_exists('edd_get_payment_gateway') || edd_get_payment_gateway($id) !== Gateway::ID) { return; }
         // Other gateways and native requests without our durable token retain their core handler.
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Exact token equality is checked against sanitize_text_field below so stripped HTML tags are rejected instead of normalized.
-        $rawToken = isset($_POST['paymos_refund_token']) && is_string($_POST['paymos_refund_token']) ? wp_unslash($_POST['paymos_refund_token']) : null;
-        if ($rawToken === null) { return; }
+        $rawToken = null;
+        if (isset($_POST['paymos_refund_token'])) {
+            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Exact token equality is checked against sanitize_text_field below so stripped HTML tags are rejected instead of normalized.
+            $rawToken = is_string($_POST['paymos_refund_token']) ? wp_unslash($_POST['paymos_refund_token']) : '';
+        }
         $input = array();
         // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- URL-encoded EDD refund form string is decoded with parse_str; nonce and monetary fields are sanitized and validated below.
         $rawData = isset($_POST['data']) && is_string($_POST['data']) ? wp_unslash($_POST['data']) : '';
         parse_str($rawData, $input);
+        if ($rawToken === null && array_key_exists('paymos_refund_token', $input)) {
+            $rawToken = is_string($input['paymos_refund_token']) ? $input['paymos_refund_token'] : '';
+        }
+        if ($rawToken === null) { return; }
         $nonce = isset($input['edd_process_refund']) && is_string($input['edd_process_refund'])
             ? sanitize_text_field(wp_unslash($input['edd_process_refund'])) : '';
         if (!current_user_can('edit_shop_payments') || $nonce === '' || !wp_verify_nonce($nonce, 'edd_process_refund')) {
@@ -799,10 +829,10 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
     }
 
-    public static function panel($order)
+    public static function panel($order, ?self $adapter = null)
     {
         $id = is_object($order) ? (int) ($order->id ?? 0) : (int) $order;
-        if ($id < 1 || !current_user_can('edit_shop_payments') || edd_get_payment_gateway($id) !== Gateway::ID) { return; }
+        if ($id < 1 || !current_user_can('edit_shop_payments') || !function_exists('edd_get_payment_gateway') || edd_get_payment_gateway($id) !== Gateway::ID) { return; }
         echo '<div id="paymos-edd-refunds" data-order-id="' . esc_attr($id) . '"></div>';
         // Administrative JavaScript fetches only this protected payment's summary/history.
         $settings = array('order_id' => $id, 'security' => wp_create_nonce('paymos_edd_refund_' . $id),
@@ -811,7 +841,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 'server_calculates' => __('Paymos calculates the available refund amount when you submit the request.', 'paymos-easy-digital-downloads'))),
             'tokens' => array('full' => wp_generate_uuid4(), 'overpayment' => wp_generate_uuid4()));
         try {
-            RefundIntentStore::install(); $adapter = new self();
+            if ($adapter === null) { RefundIntentStore::install(); $adapter = new self(); }
             echo '<h3>' . esc_html(RefundCopy::text('history_title')) . '</h3><ul>';
             foreach ($adapter->store->forPayment((string) $id) as $intent) {
                 if (!in_array($intent->cashState(), array('failed', 'cancelled', 'completed'), true)) { $settings['tokens'][$intent->mode()] = $intent->toArray()['request_token']; }
@@ -819,6 +849,26 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 echo '<li><p>' . esc_html(RefundCopy::text($intent->mode() === 'full' ? 'full_action' : 'overpayment_action'))
                     . '</p><p>' . esc_html(RefundCopy::message($view)) . '</p>';
                 if ($view['amount'] !== null) { echo '<p><code>' . esc_html($view['amount'] . ' ' . $view['asset']) . '</code></p>'; }
+                echo '</li>';
+            }
+            foreach ($adapter->store->externalForPayment((string) $id) as $external) {
+                if (!is_array($external) || !isset($external['observation']) || !is_array($external['observation'])) { continue; }
+                $obs = $external['observation'];
+                $extMode = isset($obs['mode']) && is_string($obs['mode']) ? $obs['mode'] : '';
+                $extStatus = isset($obs['status']) && is_string($obs['status']) ? $obs['status'] : '';
+                $needsReview = isset($external['review_reason']) && $external['review_reason'] !== null && $external['review_reason'] !== '';
+                $extView = array(
+                    'mode' => $extMode,
+                    'cash_state' => $needsReview ? RefundStates::REVIEW : $extStatus,
+                    'native_state' => $needsReview
+                        ? RefundStates::NATIVE_REVIEW
+                        : ($extStatus === 'completed' && !empty($external['note_id']) ? RefundStates::PROJECTION_APPLIED : RefundStates::PROJECTION_NONE),
+                );
+                echo '<li><p>' . esc_html(RefundCopy::text('external_label') . ' — ' . RefundCopy::text($extMode === 'full' ? 'full_mode' : 'overpayment_mode'))
+                    . '</p><p>' . esc_html(RefundCopy::message($extView)) . '</p>';
+                if (isset($obs['amount'], $obs['currency'], $obs['network']) && is_scalar($obs['amount']) && is_scalar($obs['currency']) && is_scalar($obs['network'])) {
+                    echo '<p><code>' . esc_html((string) $obs['amount'] . ' ' . (string) $obs['currency'] . '/' . (string) $obs['network']) . '</code></p>';
+                }
                 echo '</li>';
             }
             echo '</ul>';

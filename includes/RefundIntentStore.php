@@ -8,6 +8,7 @@ use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\EffectClaim;
 use Paymos\Plugin\NativeProjectionResult;
 use Paymos\Plugin\RefundCandidateStoreInterface;
+use Paymos\Plugin\RefundCoordinator;
 use Paymos\Plugin\RefundIntent;
 use Paymos\Plugin\RefundIntentPage;
 use Paymos\Plugin\RefundIntentStoreInterface;
@@ -140,6 +141,9 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
     public function loadOrder()
     {
         $this->assertOwned();
+        if (!function_exists('edd_get_order')) {
+            return false;
+        }
         PaymentRepository::refresh((int) $this->paymentKey);
         return edd_get_order((int) $this->paymentKey);
     }
@@ -194,6 +198,9 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
         } catch (\Throwable $error) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom durable refund state requires authoritative SQL under the existing transaction/ownership fences; object caching could replay stale financial state.
             $wpdb->query('ROLLBACK');
+            if ($this->paymentKey !== null) {
+                PaymentRepository::refresh((int) $this->paymentKey);
+            }
             throw $error;
         } finally {
             $this->transactionDepth--;
@@ -416,7 +423,12 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
             $intent = $this->getIntent($operationId);
             $data = $intent->toArray();
             $checks = $data['checks'] + 1;
-            $historical = in_array($intent->cashState(), array(RefundStates::COMPLETED, RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW), true);
+            $recoverableReadUnavailable = $intent->cashState() === RefundStates::REVIEW
+                && $data['review_reason'] === 'refund_read_unavailable'
+                && $intent->candidateWithdrawalId() !== null
+                && $intent->readRetryCount() < RefundCoordinator::MAX_READ_RETRIES;
+            $historical = !$recoverableReadUnavailable
+                && in_array($intent->cashState(), array(RefundStates::COMPLETED, RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW), true);
             $delays = array(60, 120, 300, 900, 3600);
             if (!$historical && time() - $data['created_at'] > 86400) {
                 $data['review_reason'] = 'refund_unresolved_over_24h';

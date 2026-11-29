@@ -3,7 +3,7 @@
  * Plugin Name: Paymos for Easy Digital Downloads
  * Plugin URI: https://paymos.io/docs/cms-easy-digital-downloads
  * Description: Accept stablecoin payments in Easy Digital Downloads through Paymos.
- * Version: 1.9.0
+ * Version: 1.9.1
  * Author: Paymos
  * Author URI: https://paymos.io
  * License: GPL-2.0-or-later
@@ -18,7 +18,7 @@ defined('ABSPATH') || exit;
 
 define('PAYMOS_EDD_PLUGIN_FILE', __FILE__);
 define('PAYMOS_EDD_PLUGIN_DIR', plugin_dir_path(__FILE__));
-define('PAYMOS_EDD_PLUGIN_VERSION', '1.9.0');
+define('PAYMOS_EDD_PLUGIN_VERSION', '1.9.1');
 
 require_once PAYMOS_EDD_PLUGIN_DIR . 'includes/Autoloader.php';
 
@@ -31,11 +31,12 @@ add_action('init', static function () {
         false,
         dirname(plugin_basename(PAYMOS_EDD_PLUGIN_FILE)) . '/languages'
     );
-});
+}, 1);
 // PAYMOS_BUNDLED_TRANSLATIONS_END
 
 add_filter('edd_payment_gateways', array(PaymosEasyDigitalDownloads\Gateway::class, 'register_gateway'));
 add_filter('edd_accepted_payment_icons', array(PaymosEasyDigitalDownloads\Gateway::class, 'accepted_payment_icons'));
+add_filter('edd_accepted_payment_paymos_image', array(PaymosEasyDigitalDownloads\Gateway::class, 'accepted_payment_icon_image'));
 add_filter('edd_settings_sections_gateways', array(PaymosEasyDigitalDownloads\Gateway::class, 'register_settings_section'));
 add_filter('edd_settings_gateways', array(PaymosEasyDigitalDownloads\Gateway::class, 'register_settings'));
 

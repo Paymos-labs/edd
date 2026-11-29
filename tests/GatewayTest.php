@@ -383,3 +383,65 @@ function test_edd_gateway_formats_float_item_prices_locale_independently()
         }
     }
 }
+
+function test_edd_gateway_syncs_order_mode_with_paymos_environment_even_when_edd_test_mode_is_off()
+{
+    // Real EDD 3.7.3 edd_insert_payment() sets order->mode from edd_is_test_mode(), ignoring $paymentData['mode'].
+    // When Paymos is in Sandbox while EDD global Test Mode is off, Gateway must sync mode='test' so refunds do not hit refund_payment_scope_conflict.
+    paymos_edd_reset_test_state();
+    paymos_edd_configure_sandbox_for_gateway_tests();
+    $GLOBALS['paymos_edd_test_mode'] = false;
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'sandbox';
+
+    $invoices = new FakePaymosInvoices();
+    Gateway::set_client_factory_for_tests(static function () use ($invoices) { return new FakePaymosClient($invoices); });
+    Gateway::process_payment(paymos_edd_purchase());
+
+    assertSameValue('test', $GLOBALS['paymos_edd_payments'][100]['mode'], 'Sandbox checkout must sync EDD order mode to test even when EDD global test mode is off.');
+
+    // Reverse: Paymos Live while EDD global Test Mode is ON must sync mode='live'.
+    paymos_edd_reset_test_state();
+    paymos_edd_write_generated_config("array(
+        'environments' => array(
+            'live' => array(
+                'api_key' => 'pk_live_123',
+                'api_secret' => 'sk_live_123',
+                'project_id' => 'prj_live_123',
+                'webhook_secret' => 'whsec_live',
+                'base_url' => 'https://api.paymos.test',
+            ),
+        ),
+    )");
+    $GLOBALS['paymos_edd_test_mode'] = true;
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+    $liveInvoices = new FakePaymosInvoices();
+    Gateway::set_client_factory_for_tests(static function () use ($liveInvoices) { return new FakePaymosClient($liveInvoices); });
+    Gateway::process_payment(paymos_edd_purchase());
+
+    assertSameValue('live', $GLOBALS['paymos_edd_payments'][100]['mode'], 'Live checkout must sync EDD order mode to live even when EDD global test mode is on.');
+}
+
+function test_edd_gateway_default_client_uses_wordpress_transport_via_client_factory()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_configure_sandbox_for_gateway_tests();
+    $GLOBALS['paymos_edd_http_requests'] = array();
+    $GLOBALS['paymos_edd_remote_handler'] = static function ($url, $args) {
+        return array(
+            'response' => array('code' => 200),
+            'headers' => array('content-type' => 'application/json'),
+            'body' => json_encode(array(
+                'invoice_id' => 'inv_wp_transport',
+                'payment_url' => 'https://checkout.paymos.io/pay/inv_wp_transport',
+                'status' => 'awaiting_client',
+            )),
+        );
+    };
+
+    Gateway::process_payment(paymos_edd_purchase());
+
+    assertSameValue(1, count($GLOBALS['paymos_edd_http_requests']), 'Default Gateway client must route through WordPressTransport (wp_safe_remote_request).');
+    assertSameValue('https://api.paymos.test/v1/invoices', $GLOBALS['paymos_edd_http_requests'][0][0], 'Gateway calls invoice create endpoint.');
+    assertSameValue(30.0, (float) $GLOBALS['paymos_edd_http_requests'][0][1]['timeout'], 'Standard ClientFactory::create uses 30s timeout.');
+    assertSameValue('inv_wp_transport', $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_invoice_id'], 'Invoice from WordPressTransport is stored.');
+}

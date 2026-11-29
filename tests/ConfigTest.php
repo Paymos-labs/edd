@@ -55,4 +55,55 @@ function test_edd_composer_requires_php_sdk_1_11_0()
         isset($composer['require']['paymos/php-sdk']) && $composer['require']['paymos/php-sdk'] === '^1.12.0',
         'EDD composer.json should require paymos/php-sdk ^1.12.0 for product presentation, existing retries and the refund re-read store.'
     );
+    assertSameValue('*', $composer['require']['ext-openssl'] ?? null, 'EDD composer.json must declare ext-openssl.');
+}
+
+function test_edd_gateway_registers_paymos_icon_key_and_svg_filter()
+{
+    paymos_edd_reset_test_state();
+
+    $gateways = Gateway::register_gateway(array());
+    assertSameValue(array('paymos'), $gateways['paymos']['icons'], 'Gateway icons should use the paymos icon key rather than a raw .svg URL.');
+
+    $icons = Gateway::accepted_payment_icons(array());
+    assertSameValue('Paymos', $icons['paymos'] ?? null, 'Accepted payment icons should register the paymos key so EDD 3.7.3 edd_string_is_image_url does not reject .svg.');
+    assertSameValue(false, isset($icons[plugins_url('assets/img/paymos.svg', PAYMOS_EDD_PLUGIN_FILE)]), 'Raw .svg URL must not be used as an accepted icon key.');
+
+    $image = apply_filters('edd_accepted_payment_paymos_image', '');
+    assertSameValue(plugins_url('assets/img/paymos.svg', PAYMOS_EDD_PLUGIN_FILE), $image, 'edd_accepted_payment_paymos_image filter must return the bundled paymos.svg URL.');
+}
+
+function test_edd_gateway_defers_translations_before_init_and_loads_textdomain_at_priority_1()
+{
+    paymos_edd_reset_test_state();
+    $GLOBALS['paymos_edd_did_action']['init'] = 0;
+    $GLOBALS['paymos_edd_i18n_calls'] = array();
+
+    $early = Gateway::register_gateway(array());
+    assertSameValue('Paymos', $early['paymos']['admin_label'], 'Early admin label falls back cleanly without calling __().');
+    assertSameValue('Pay with stablecoins', $early['paymos']['checkout_label'], 'Early checkout label falls back cleanly without calling __().');
+    assertSameValue(array(), $GLOBALS['paymos_edd_i18n_calls'], 'No __() calls may fire before init on WP 6.7+.');
+
+    $GLOBALS['paymos_edd_did_action']['init'] = 1;
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_title'] = 'Custom Crypto Title';
+    $GLOBALS['paymos_edd_i18n_calls'] = array();
+    $configured = Gateway::register_gateway(array());
+    assertSameValue('Custom Crypto Title', $configured['paymos']['checkout_label'], 'Configured title must be used directly.');
+    assertSameValue(array(array('Paymos', 'paymos-easy-digital-downloads')), $GLOBALS['paymos_edd_i18n_calls'], 'Default checkout_label must not call __() when paymos_title is already set.');
+
+    assertTrueValue(!empty($GLOBALS['paymos_edd_hooks']['init'][1]), 'Plugin entry must hook load_plugin_textdomain on init at priority 1.');
+}
+
+function test_edd_language_headers_have_no_placeholders()
+{
+    foreach (array(
+        dirname(__DIR__) . '/languages/paymos-easy-digital-downloads.pot',
+        dirname(__DIR__) . '/languages/paymos-easy-digital-downloads-zh_CN.po',
+    ) as $path) {
+        $content = (string) file_get_contents($path);
+        foreach (array('FULL NAME', 'EMAIL@ADDRESS', 'LL@li.org', 'YEAR-MO-DA', 'wordpress.org/support/plugin/html') as $placeholder) {
+            assertSameValue(false, strpos($content, $placeholder), basename($path) . ' must not contain placeholder: ' . $placeholder);
+        }
+        assertContainsValue('support@paymos.io', $content, basename($path) . ' must use Paymos support contact.');
+    }
 }

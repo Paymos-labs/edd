@@ -286,7 +286,7 @@ function test_edd_resumed_purchase_cannot_rebuild_a_locked_or_completed_order()
 
 function test_edd_checkout_rejects_untrusted_host_and_non_https_payment_urls()
 {
-    foreach(array('http://checkout.paymos.io/pay/inv_123','https://checkout.paymos.io.evil.test/pay/inv_123','https://checkout.paymos.io@evil.test/pay/inv_123','https://evil.test/pay/inv_123','javascript:alert(1)') as $url) {
+    foreach(array('http://checkout.paymos.io/pay/inv_123','https://checkout-local.paymos.io/pay/inv_123','https://checkout.paymos.io.evil.test/pay/inv_123','https://checkout.paymos.io@evil.test/pay/inv_123','https://evil.test/pay/inv_123','javascript:alert(1)') as $url) {
         paymos_edd_reset_test_state();paymos_edd_seed_payment();
         unset($GLOBALS['paymos_edd_payments'][100],$GLOBALS['paymos_edd_payment_meta'][100]);
         Gateway::set_client_factory_for_tests(static function () use ($url) {return new FakePaymosClient(new FakePaymosInvoices(array('invoice_id'=>'inv_123','payment_url'=>$url,'status'=>'awaiting_client')));});
@@ -537,4 +537,75 @@ function test_edd_renewal_refuses_wrong_unknown_or_repeatedly_closed_api_invoice
         foreach($GLOBALS['paymos_edd_redirects'] as $url) {assertTrueValue(strpos($url,'https://checkout.paymos.io/')!==0,'Unsafe or closed API response must not be used as a checkout redirect.');}
         assertSameValue(0,$GLOBALS['paymos_edd_completion_count'],'Checkout renewal must never issue downloads.');
     }
+}
+
+
+function test_edd_uninstall_scoped_cleanup_preserves_nonempty_refund_history_and_drops_empty_tables()
+{
+    paymos_edd_reset_test_state(); paymos_edd_seed_payment();
+    $GLOBALS['paymos_edd_blog_id'] = 1;
+    $GLOBALS['paymos_edd_blog_stack'] = array();
+    $GLOBALS['paymos_edd_multisite'] = true;
+    $GLOBALS['paymos_edd_dropped_tables'] = array();
+    $GLOBALS['paymos_edd_cleared_cron'] = array();
+    $GLOBALS['paymos_edd_get_sites_args'] = array();
+
+    $GLOBALS['wpdb']->tables = array(
+        'wp_paymos_edd_refund_intents' => 0,
+        'wp_paymos_edd_refund_observations' => 0,
+        'wp_2_paymos_edd_refund_intents' => 2,
+        'wp_2_paymos_edd_refund_observations' => 0,
+    );
+    $baseOptions = array(
+        'paymos_edd_credentials_v1' => 'encrypted',
+        'paymos_edd_connect_state_v1' => 'encrypted',
+        'paymos_edd_event_schema_version' => '2',
+        'paymos_edd_refund_schema' => '1',
+        'paymos_edd_refund_installation' => '00000000-0000-4000-8000-000000000001',
+        'paymos_edd_refund_discovery_abc123' => 'cursor_1',
+        'paymos_edd_refund_discovery_def456' => 'cursor_2',
+        'unrelated_option' => 'keep_me',
+        'edd_settings' => array(
+            'paymos_title' => 'Pay',
+            'paymos_mode' => 'live',
+            'paymos_debug_logging' => true,
+            'gateways' => array('paymos' => '1', 'stripe' => '1'),
+            'currency' => 'USD',
+        ),
+    );
+    $GLOBALS['paymos_edd_options'] = $baseOptions;
+    $GLOBALS['paymos_edd_blogs'] = array(1 => $baseOptions, 2 => $baseOptions);
+
+    if (!defined('WP_UNINSTALL_PLUGIN')) { define('WP_UNINSTALL_PLUGIN', true); }
+    require dirname(__DIR__) . '/uninstall.php';
+
+    assertTrueValue(array_key_exists('network_id', $GLOBALS['paymos_edd_get_sites_args'][0]) && $GLOBALS['paymos_edd_get_sites_args'][0]['network_id'] === null,
+        'Multisite uninstall must pass network_id => null to get_sites().');
+    assertSameValue(array(
+        array('wp_', 'paymos_edd_cleanup_events'),
+        array('wp_', 'paymos_edd_refunds_reconcile'),
+        array('wp_2_', 'paymos_edd_cleanup_events'),
+        array('wp_2_', 'paymos_edd_refunds_reconcile'),
+    ), $GLOBALS['paymos_edd_cleared_cron'], 'Both cleanup and refund reconcile cron hooks must be cleared on every blog.');
+
+    $blog1 = $GLOBALS['paymos_edd_blogs'][1];
+    assertSameValue(false, isset($blog1['paymos_edd_refund_schema']), 'Blog 1 empty refund tables allow schema option deletion.');
+    assertSameValue(false, isset($blog1['paymos_edd_refund_installation']), 'Blog 1 empty refund tables allow installation option deletion.');
+    assertSameValue(false, isset($blog1['paymos_edd_refund_discovery_abc123']), 'Blog 1 discovery cursors must be deleted.');
+    assertSameValue(false, isset($blog1['paymos_edd_refund_discovery_def456']), 'Blog 1 all discovery cursors must be deleted.');
+    assertSameValue('keep_me', $blog1['unrelated_option'], 'Unrelated options must be preserved.');
+    assertSameValue(array('gateways' => array('stripe' => '1'), 'currency' => 'USD'), $blog1['edd_settings'], 'edd_settings[gateways][paymos] must be removed while keeping other gateways.');
+
+    $blog2 = $GLOBALS['paymos_edd_blogs'][2];
+    assertSameValue('1', $blog2['paymos_edd_refund_schema'] ?? null, 'Blog 2 non-empty refund history must retain schema option.');
+    assertSameValue('00000000-0000-4000-8000-000000000001', $blog2['paymos_edd_refund_installation'] ?? null, 'Blog 2 non-empty refund history must retain installation option.');
+    assertSameValue(false, isset($blog2['paymos_edd_refund_discovery_abc123']), 'Blog 2 discovery cursors must still be deleted.');
+    assertSameValue(array('gateways' => array('stripe' => '1'), 'currency' => 'USD'), $blog2['edd_settings'], 'Blog 2 edd_settings[gateways][paymos] must be removed.');
+
+    assertTrueValue(in_array('wp_paymos_edd_refund_intents', $GLOBALS['paymos_edd_dropped_tables'], true), 'Empty blog 1 intents table is dropped.');
+    assertTrueValue(in_array('wp_paymos_edd_refund_observations', $GLOBALS['paymos_edd_dropped_tables'], true), 'Empty blog 1 observations table is dropped.');
+    assertSameValue(false, in_array('wp_2_paymos_edd_refund_intents', $GLOBALS['paymos_edd_dropped_tables'], true), 'Non-empty blog 2 intents table MUST NOT be dropped.');
+    assertTrueValue(in_array('wp_2_paymos_edd_refund_observations', $GLOBALS['paymos_edd_dropped_tables'], true), 'Empty blog 2 observations table is dropped.');
+
+    $GLOBALS['paymos_edd_multisite'] = false;
 }

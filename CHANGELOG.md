@@ -8,6 +8,13 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-11-29
+
+- fix(edd): guard Reflection::setAccessible in tests for PHP 8.5/8.6
+- fix(wordpress): harden WooCommerce 11.3, EDD 3.7.3, GiveWP 4.20, and PHP SDK for WP 7.2 and PHP 8.6
+- chore: bundle Paymos PHP SDK v1.13.1
+- chore: rebuild canonical CMS package
+
 ## [1.9.0] - 2026-11-29
 
 - feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6

@@ -393,7 +393,7 @@ namespace {
         \EDD\Emails\Registry::$available = true; \EDD\Emails\Registry::$mail = array(); \EDD\Emails\Registry::$throwAfterSend = false;
         $store = new EddRefundMemoryStore(); $transport = new EddRefundTransport(); $transport->store = $store;
         $client = new \Paymos\Client(new \Paymos\ClientConfig('pk_test', 'sk_test', 'https://api.paymos.test', 30), $transport);
-        $config = array('api_key' => 'pk_test', 'project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1, 'refunds_enabled' => false);
+        $config = array('api_key' => 'pk_test', 'api_secret' => 'sk_test', 'project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1, 'refunds_enabled' => false);
         $adapter = new \PaymosEasyDigitalDownloads\RefundAdapter($store, static function () use ($client) { return $client; },
             static function ($environment) use ($config) { return $environment === 'sandbox' ? $config : array(); });
         return array($adapter, $store, $transport);

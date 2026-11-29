@@ -21,16 +21,30 @@
     var node = statusNode();
     if (node) { node.textContent = message; node.style.color = failed ? '#b91c1c' : '#374151'; }
   }
+  function safeApprovalUrl(url) {
+    if (typeof url !== 'string' || !url) return null;
+    if (typeof URL === 'function') {
+      try {
+        var parsed = new URL(url);
+        return parsed.protocol === 'https:' ? parsed.href : null;
+      } catch (error) {
+        return null;
+      }
+    }
+    return /^https:\/\/[^\s/@?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url) ? url : null;
+  }
   // Renders the recovery path as real markup so the merchant can still reach the
   // approval page after the browser blocked the tab.
   function manualApproval(url, userCode) {
+    var safeUrl = safeApprovalUrl(url);
+    if (!safeUrl) { terminalError(labels.failed); return; }
     var node = statusNode();
     if (!node) return;
     awaitingManualApproval = true;
     node.textContent = '';
     node.style.color = '#b91c1c';
     var link = document.createElement('a');
-    link.href = url;
+    link.href = safeUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.textContent = labels.approval_link;
@@ -80,11 +94,13 @@
 
     post(config.startAction).then(function (response) {
       if (!response.success) throw new Error((response.data && response.data.message) || labels.failed);
+      var verificationUrl = safeApprovalUrl(response.data && response.data.verification_url);
+      if (!verificationUrl) throw new Error(labels.failed);
       if (tab && !tab.closed) {
-        tab.location = response.data.verification_url;
+        tab.location = verificationUrl;
         status(labels.waiting + ' ' + labels.code + ' ' + response.data.user_code, false, true);
       } else {
-        manualApproval(response.data.verification_url, response.data.user_code);
+        manualApproval(verificationUrl, response.data.user_code);
       }
       // Polling starts either way: a merchant who opens the link manually must still
       // have their approval picked up.

@@ -263,3 +263,98 @@ function test_edd_connect_poll_accepts_exact_active_flow()
         'Verified credentials are installed for the current flow.');
     assertSameValue(array(), ConnectStateStore::load(), 'Completed flow is consumed.');
 }
+
+function test_edd_settings_url_uses_download_post_type_or_edd_get_admin_url()
+{
+    paymos_edd_reset_test_state();
+    $links = PaymosEasyDigitalDownloads\StorefrontHooks::plugin_action_links(array());
+    assertContainsValue('edit.php?post_type=download&page=edd-settings&tab=gateways&section=paymos', $links[0], 'Plugin action link must point to the Downloads CPT settings URL, never admin.php.');
+    assertSameValue(false, strpos($links[0], 'admin.php?page=edd-settings'), 'Plugin action link must never point to broken admin.php?page=edd-settings.');
+
+    $GLOBALS['paymos_edd_remote_handler'] = static function ($url, $args) {
+        return array('response' => array('code' => 200), 'headers' => array(), 'body' => json_encode(array(
+            'device_code' => 'device-A',
+            'user_code' => 'ABCD-EFGH',
+            'verification_uri_complete' => 'https://app.paymos.io/connect/cms/verify?user_code=ABCD-EFGH',
+            'expires_in' => 600,
+            'interval' => 5,
+        )));
+    };
+    PaymosEasyDigitalDownloads\ConnectController::start();
+    assertSameValue(true, $GLOBALS['paymos_edd_refund_json']['success'], 'Connect start succeeds with valid settings return_url.');
+    $verificationUrl = (string) ($GLOBALS['paymos_edd_refund_json']['data']['verification_url'] ?? '');
+    parse_str((string) parse_url($verificationUrl, PHP_URL_QUERY), $query);
+    assertSameValue(
+        'https://shop.example.com/wp-admin/edit.php?post_type=download&page=edd-settings&tab=gateways&section=paymos',
+        $query['return_url'] ?? '',
+        'ConnectController::start must append the valid Downloads settings URL as return_url.'
+    );
+
+    // Verify edd_get_admin_url() takes precedence when EDD defines it.
+    $script = sprintf(
+        'define("ABSPATH", %s); define("PAYMOS_EDD_PLUGIN_DIR", %s); define("PAYMOS_EDD_PLUGIN_FILE", %s);'
+        . ' function edd_get_admin_url($args = array()) { return "https://shop.example.com/custom-edd?" . http_build_query($args); }'
+        . ' function admin_url($p = "") { return "https://shop.example.com/wp-admin/" . $p; }'
+        . ' function esc_url($u) { return $u; } function esc_html__($t, $d = "") { return $t; }'
+        . ' require %s . "includes/StorefrontHooks.php"; require %s . "includes/ConnectController.php";'
+        . ' $links = PaymosEasyDigitalDownloads\StorefrontHooks::plugin_action_links(array());'
+        . ' $rm = new ReflectionMethod(PaymosEasyDigitalDownloads\ConnectController::class, "settingsUrl"); if (PHP_VERSION_ID < 80100) { $rm->setAccessible(true); }'
+        . ' echo json_encode(array($links[0], $rm->invoke(null)));',
+        var_export(__DIR__, true),
+        var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+        var_export(PAYMOS_EDD_PLUGIN_FILE, true),
+        var_export(PAYMOS_EDD_PLUGIN_DIR, true),
+        var_export(PAYMOS_EDD_PLUGIN_DIR, true)
+    );
+    $output = paymos_edd_run_php_subprocess($script);
+    $decoded = json_decode($output, true);
+    $expected = 'https://shop.example.com/custom-edd?page=edd-settings&tab=gateways&section=paymos';
+    assertContainsValue($expected, $decoded[0] ?? '', 'StorefrontHooks must prefer edd_get_admin_url() when available.');
+    assertSameValue($expected, $decoded[1] ?? '', 'ConnectController::settingsUrl() must prefer edd_get_admin_url() when available.');
+}
+
+function test_edd_connect_enqueue_assets_is_scoped_to_paymos_gateway_settings_tab()
+{
+    $originalGet = $_GET;
+    try {
+        // Wrong screen hook
+        paymos_edd_reset_test_state();
+        $_GET = array('tab' => 'gateways', 'section' => 'paymos');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('edit.php');
+        assertSameValue(array(), $GLOBALS['paymos_edd_enqueued_scripts'], 'Script must not enqueue on unrelated admin screens.');
+
+        // Wrong tab
+        paymos_edd_reset_test_state();
+        $_GET = array('tab' => 'general', 'section' => 'paymos');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('download_page_edd-settings');
+        assertSameValue(array(), $GLOBALS['paymos_edd_enqueued_scripts'], 'Script must not enqueue on non-gateways tabs.');
+
+        // Wrong section
+        paymos_edd_reset_test_state();
+        $_GET = array('tab' => 'gateways', 'section' => 'stripe');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('download_page_edd-settings');
+        assertSameValue(array(), $GLOBALS['paymos_edd_enqueued_scripts'], 'Script must not enqueue on another gateway section.');
+
+        // Array query parameter (must not emit PHP warning or enqueue)
+        paymos_edd_reset_test_state();
+        $_GET = array('tab' => array('gateways'), 'section' => 'paymos');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('download_page_edd-settings');
+        assertSameValue(array(), $GLOBALS['paymos_edd_enqueued_scripts'], 'Non-scalar query parameters must not enqueue.');
+
+        // Missing capability
+        paymos_edd_reset_test_state();
+        $GLOBALS['paymos_edd_refund_permission'] = false;
+        $_GET = array('tab' => 'gateways', 'section' => 'paymos');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('download_page_edd-settings');
+        assertSameValue(array(), $GLOBALS['paymos_edd_enqueued_scripts'], 'Unauthorized users must not receive connect script or nonce.');
+
+        // Exact Paymos settings screen + authorized user
+        paymos_edd_reset_test_state();
+        $_GET = array('tab' => 'gateways', 'section' => 'paymos');
+        PaymosEasyDigitalDownloads\ConnectController::enqueue_assets('download_page_edd-settings');
+        assertTrueValue(isset($GLOBALS['paymos_edd_enqueued_scripts']['paymos-edd-connect']), 'Exact Paymos settings page must enqueue connect.js.');
+        assertTrueValue(isset($GLOBALS['paymos_edd_localized_scripts']['paymos-edd-connect']), 'Exact Paymos settings page must localize PaymosEddConnect.');
+    } finally {
+        $_GET = $originalGet;
+    }
+}

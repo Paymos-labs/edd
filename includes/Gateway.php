@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace PaymosEasyDigitalDownloads;
 
-use Paymos\Client;
-use Paymos\ClientConfig;
 use Paymos\Exception\ApiException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
@@ -25,17 +23,89 @@ final class Gateway
 
     public static function refund_input(int $orderId, array $input): array
     {
-        if (!class_exists('EDD\\Orders\\Refunds\\FormParser') || !class_exists('EDD\\Orders\\Refunds\\Validator')
-            || !\EDD\Orders\Refunds\FormParser::verify_nonce($input)
-            || !isset($input['refund_order_item']) || !is_array($input['refund_order_item'])) {
+        if (!function_exists('edd_get_order') || !function_exists('edd_get_order_refunds')
+            || !class_exists('EDD\\Orders\\Refunds\\Validator')) {
+            throw new \RuntimeException('refund_native_form_invalid');
+        }
+        $nonceValid = class_exists('EDD\\Orders\\Refunds\\FormParser')
+            && method_exists('EDD\\Orders\\Refunds\\FormParser', 'verify_nonce')
+            ? (bool) \EDD\Orders\Refunds\FormParser::verify_nonce($input)
+            : (bool) wp_verify_nonce(
+                isset($input['edd_process_refund']) && is_scalar($input['edd_process_refund'])
+                    ? sanitize_text_field((string) $input['edd_process_refund'])
+                    : '',
+                'edd_process_refund'
+            );
+        if (!$nonceValid || !isset($input['refund_order_item']) || !is_array($input['refund_order_item'])) {
             throw new \RuntimeException('refund_native_form_invalid');
         }
         $order = edd_get_order($orderId);
         if (!$order || $order->gateway !== self::ID || $order->type !== 'sale') {
             throw new \RuntimeException('refund_payment_mapping_invalid');
         }
-        $items = \EDD\Orders\Refunds\FormParser::parse_order_items($input);
-        $adjustments = \EDD\Orders\Refunds\FormParser::parse_adjustments($input);
+        $orderUntaxed = self::orderHasNoTax($order);
+        if (class_exists('EDD\\Orders\\Refunds\\FormParser')) {
+            $rawItems = \EDD\Orders\Refunds\FormParser::parse_order_items($input);
+            $rawAdjustments = \EDD\Orders\Refunds\FormParser::parse_adjustments($input);
+        } else {
+            $rawItems = self::parseRefundItems($input);
+            $rawAdjustments = self::parseRefundAdjustments($input);
+        }
+        $items = array();
+        $normalizedItems = array();
+        foreach ($rawItems as $item) {
+            if (!is_array($item) || !isset($item['order_item_id'])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $itemId = (int) $item['order_item_id'];
+            if (isset($normalizedItems[(string) $itemId])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $quantity = isset($item['quantity']) && is_scalar($item['quantity']) ? trim((string) $item['quantity']) : '';
+            $subtotal = self::sanitizeRefundAmount($item['subtotal'] ?? '');
+            if (array_key_exists('tax', $item) && $item['tax'] !== null && !is_scalar($item['tax'])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $hasTax = array_key_exists('tax', $item) && $item['tax'] !== null && trim((string) $item['tax']) !== '';
+            $tax = $hasTax ? self::sanitizeRefundAmount($item['tax']) : ($orderUntaxed ? '0' : '');
+            $items[] = array(
+                'order_item_id' => $itemId,
+                'quantity' => $quantity,
+                'subtotal' => $subtotal,
+                'tax' => $tax,
+            );
+            $normalizedItems[(string) $itemId] = array(
+                'quantity' => $quantity,
+                'subtotal' => $subtotal,
+                'tax' => $tax,
+            );
+        }
+        $adjustments = array();
+        $normalizedAdjustments = array();
+        foreach ($rawAdjustments as $adjustment) {
+            if (!is_array($adjustment) || !isset($adjustment['adjustment_id'])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $adjustmentId = (int) $adjustment['adjustment_id'];
+            if (isset($normalizedAdjustments[(string) $adjustmentId])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $subtotal = self::sanitizeRefundAmount($adjustment['subtotal'] ?? '');
+            if (array_key_exists('tax', $adjustment) && $adjustment['tax'] !== null && !is_scalar($adjustment['tax'])) {
+                throw new \RuntimeException('refund_native_form_invalid');
+            }
+            $hasTax = array_key_exists('tax', $adjustment) && $adjustment['tax'] !== null && trim((string) $adjustment['tax']) !== '';
+            $tax = $hasTax ? self::sanitizeRefundAmount($adjustment['tax']) : ($orderUntaxed ? '0' : '');
+            $adjustments[] = array(
+                'adjustment_id' => $adjustmentId,
+                'subtotal' => $subtotal,
+                'tax' => $tax,
+            );
+            $normalizedAdjustments[(string) $adjustmentId] = array(
+                'subtotal' => $subtotal,
+                'tax' => $tax,
+            );
+        }
         if (PaymentRepository::isComplete($orderId) && count(edd_get_order_refunds($orderId)) === 0) {
             $validator = new \EDD\Orders\Refunds\Validator($order, $items, $adjustments);
             $validator->validate_and_calculate_totals();
@@ -43,7 +113,151 @@ final class Gateway
                 throw new \RuntimeException('refund_partial_draft_rejected');
             }
         }
-        return $input;
+        $normalized = $input;
+        $normalized['refund_order_item'] = $normalizedItems;
+        $normalized['refund_order_adjustment'] = $normalizedAdjustments;
+        return $normalized;
+    }
+
+    /**
+     * Normalize a formatted EDD refund amount (e.g. "1,000.00" or "19,99") into a plain decimal string.
+     *
+     * @param mixed $value
+     */
+    public static function sanitizeRefundAmount($value): string
+    {
+        if (!is_scalar($value)) {
+            return '';
+        }
+        $raw = trim((string) $value);
+        if ($raw === '') {
+            return '';
+        }
+        if (function_exists('edd_sanitize_amount')) {
+            return trim((string) edd_sanitize_amount($raw));
+        }
+        $thousands = (string) self::option('thousands_separator', ',');
+        $decimal = (string) self::option('decimal_separator', '.');
+        if ($thousands === $decimal) {
+            $thousands = $decimal === ',' ? '.' : ',';
+        }
+        if ($thousands !== '' && preg_match('/^-?[0-9]{1,3}(?:' . preg_quote($thousands, '/') . '[0-9]{3})+(?:' . preg_quote($decimal, '/') . '[0-9]+)?$/D', $raw) === 1) {
+            $normalized = str_replace($thousands, '', $raw);
+            return $decimal === '.' ? $normalized : str_replace($decimal, '.', $normalized);
+        }
+        if ($decimal !== '.' && $decimal !== '' && preg_match('/^-?[0-9]+' . preg_quote($decimal, '/') . '[0-9]+$/D', $raw) === 1) {
+            return str_replace($decimal, '.', $raw);
+        }
+        if (preg_match('/^-?[0-9]+(?:\.[0-9]+)?$/D', $raw) === 1) {
+            return $raw;
+        }
+        if (preg_match('/^-?[0-9]+,[0-9]{1,2}$/D', $raw) === 1) {
+            return str_replace(',', '.', $raw);
+        }
+        return $raw;
+    }
+
+    private static function orderHasNoTax($order): bool
+    {
+        if (isset($order->tax) && is_scalar($order->tax) && trim((string) $order->tax) !== ''
+            && !AmountGuard::amountsEqual((string) $order->tax, '0')) {
+            return false;
+        }
+        if (method_exists($order, 'get_items')) {
+            foreach ($order->get_items() as $item) {
+                if (is_object($item) && method_exists($item, 'get_refundable_amounts')) {
+                    $amounts = $item->get_refundable_amounts();
+                    if (isset($amounts['tax']) && !AmountGuard::amountsEqual((string) $amounts['tax'], '0')) {
+                        return false;
+                    }
+                } elseif (is_object($item) && isset($item->tax) && !AmountGuard::amountsEqual((string) $item->tax, '0')) {
+                    return false;
+                }
+            }
+        }
+        $adjustments = array();
+        if (method_exists($order, 'get_fees')) {
+            $adjustments = array_merge($adjustments, $order->get_fees());
+        }
+        if (method_exists($order, 'get_adjustments')) {
+            $adjustments = array_merge($adjustments, $order->get_adjustments());
+        }
+        foreach ($adjustments as $adjustment) {
+            if (!is_object($adjustment) || !in_array($adjustment->type ?? '', array('fee', 'credit'), true)) {
+                continue;
+            }
+            if (method_exists($adjustment, 'get_refundable_amounts')) {
+                $amounts = $adjustment->get_refundable_amounts();
+                if (isset($amounts['tax']) && !AmountGuard::amountsEqual((string) $amounts['tax'], '0')) {
+                    return false;
+                }
+            } elseif (isset($adjustment->tax) && !AmountGuard::amountsEqual((string) $adjustment->tax, '0')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array<int, array<string, mixed>>
+     */
+    private static function parseRefundItems(array $input): array
+    {
+        $items = array();
+        if (!isset($input['refund_order_item']) || !is_array($input['refund_order_item'])) {
+            return $items;
+        }
+        foreach ($input['refund_order_item'] as $id => $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $quantity = isset($item['quantity']) && is_scalar($item['quantity']) ? trim((string) $item['quantity']) : '';
+            if ($quantity === '' || $quantity === '0') {
+                continue;
+            }
+            $row = array(
+                'order_item_id' => (int) $id,
+                'quantity' => $quantity,
+                'subtotal' => $item['subtotal'] ?? '',
+            );
+            if (array_key_exists('tax', $item)) {
+                $row['tax'] = $item['tax'];
+            }
+            $items[] = $row;
+        }
+        return $items;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array<int, array<string, mixed>>
+     */
+    private static function parseRefundAdjustments(array $input): array
+    {
+        $adjustments = array();
+        if (!isset($input['refund_order_adjustment']) || !is_array($input['refund_order_adjustment'])) {
+            return $adjustments;
+        }
+        foreach ($input['refund_order_adjustment'] as $id => $adjustment) {
+            if (!is_array($adjustment)) {
+                continue;
+            }
+            $subtotal = isset($adjustment['subtotal']) && is_scalar($adjustment['subtotal']) ? trim((string) $adjustment['subtotal']) : '';
+            $tax = isset($adjustment['tax']) && is_scalar($adjustment['tax']) ? trim((string) $adjustment['tax']) : '';
+            if ($subtotal === '' && $tax === '') {
+                continue;
+            }
+            $row = array(
+                'adjustment_id' => (int) $id,
+                'subtotal' => $adjustment['subtotal'] ?? '',
+            );
+            if (array_key_exists('tax', $adjustment)) {
+                $row['tax'] = $adjustment['tax'];
+            }
+            $adjustments[] = $row;
+        }
+        return $adjustments;
     }
 
     /**
@@ -56,10 +270,17 @@ final class Gateway
             $gateways = array();
         }
 
+        $canTranslate = function_exists('did_action') && did_action('init') > 0;
+        $adminLabel = $canTranslate ? __('Paymos', 'paymos-easy-digital-downloads') : 'Paymos';
+        $configuredTitle = self::option('paymos_title', '');
+        $checkoutLabel = is_scalar($configuredTitle) && trim((string) $configuredTitle) !== ''
+            ? (string) $configuredTitle
+            : ($canTranslate ? __('Pay with stablecoins', 'paymos-easy-digital-downloads') : 'Pay with stablecoins');
+
         $gateways[self::ID] = array(
-            'admin_label' => __('Paymos', 'paymos-easy-digital-downloads'),
-            'checkout_label' => self::option('paymos_title', __('Pay with stablecoins', 'paymos-easy-digital-downloads')),
-            'icons' => array(plugins_url('assets/img/paymos.svg', PAYMOS_EDD_PLUGIN_FILE)),
+            'admin_label' => $adminLabel,
+            'checkout_label' => $checkoutLabel,
+            'icons' => array(self::ID),
             'supports' => array(),
         );
 
@@ -76,8 +297,17 @@ final class Gateway
             $icons = array();
         }
 
-        $icons[plugins_url('assets/img/paymos.svg', PAYMOS_EDD_PLUGIN_FILE)] = 'Paymos';
+        $icons[self::ID] = 'Paymos';
         return $icons;
+    }
+
+    /**
+     * @param string $image
+     * @return string
+     */
+    public static function accepted_payment_icon_image($image = '')
+    {
+        return plugins_url('assets/img/paymos.svg', PAYMOS_EDD_PLUGIN_FILE);
     }
 
     /**
@@ -233,6 +463,12 @@ final class Gateway
             PaymentRepository::assertPaymosPayment($paymentId);
             if (PaymentRepository::isProtected($paymentId)) {
                 throw new \RuntimeException('EDD payment is already terminal.');
+            }
+            $environment = Config::mode();
+            $existingEnvironment = PaymentRepository::getMeta($paymentId, '_paymos_environment');
+            if (($existingEnvironment === '' || $existingEnvironment === $environment) && function_exists('edd_update_order')) {
+                edd_update_order((int) $paymentId, array('mode' => $environment === 'live' ? 'live' : 'test'));
+                PaymentRepository::refresh($paymentId);
             }
             self::processRecordedPayment($paymentId, $purchaseData, $amount, $currency, $lock);
         } catch (\Throwable $e) {
@@ -396,12 +632,7 @@ final class Gateway
             return call_user_func(self::$clientFactory, $environment, $config);
         }
 
-        return new Client(new ClientConfig(
-            (string) $config['api_key'],
-            (string) $config['api_secret'],
-            (string) $config['base_url'],
-            30
-        ));
+        return ClientFactory::create($config);
     }
 
     /**
@@ -482,6 +713,10 @@ final class Gateway
         $external = 'edd_' . (int) $paymentId . '_' . bin2hex(random_bytes(16));
         $lock->assertOwned();
         // Durable intent precedes POST, including when the response is lost.
+        if (function_exists('edd_update_order')) {
+            edd_update_order((int) $paymentId, array('mode' => $environment === 'live' ? 'live' : 'test'));
+            PaymentRepository::refresh($paymentId);
+        }
         PaymentRepository::updateMeta($paymentId, '_paymos_external_order_id', $external);
         PaymentRepository::updateMeta($paymentId, '_paymos_environment', $environment);
         PaymentRepository::updateMeta($paymentId, '_paymos_project_id', (string) $config['project_id']);
@@ -726,7 +961,7 @@ final class Gateway
             || (isset($parts['port']) && $parts['port'] !== 443)) {
             return false;
         }
-        return in_array(strtolower($parts['host']), array('checkout.paymos.io', 'checkout-local.paymos.io'), true);
+        return strtolower($parts['host']) === 'checkout.paymos.io';
     }
 
     /**
