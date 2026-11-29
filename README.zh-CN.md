@@ -9,7 +9,7 @@ Easy Digital Downloads 官方 Paymos 稳定币支付网关，面向出海数字�
 
 ## 环境要求
 
-- WordPress 6.5 及以上版本，已测试兼容至 7.0——即 `paymos-easy-digital-downloads.php` 插件头声明的最低要求
+- WordPress 6.5 及以上版本，已测试兼容至 7.2——即 `paymos-easy-digital-downloads.php` 插件头声明的最低要求
 - Easy Digital Downloads，已在插件头中声明为必需依赖；本网关写入的是 EDD 3.x 订单模型
 - PHP 7.4 及以上版本且启用 OpenSSL——凭据采用 AES-256-GCM 加密封装
 - 可从公网访问的 HTTPS 站点。Webhook 是您自有域名上的 REST 路由，通知绝不会发送到回环地址、内网地址或链路本地地址

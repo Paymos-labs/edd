@@ -9,7 +9,7 @@ Easy Digital Downloads için resmi Paymos ödeme ağ geçidi. Alıcı ödeme ad�
 
 ## Gereksinimler
 
-- WordPress 6.5 veya üzeri, 7.0 sürümüne kadar test edilmiştir — `paymos-easy-digital-downloads.php` eklenti üst bilgisindeki alt sınır
+- WordPress 6.5 veya üzeri, 7.2 sürümüne kadar test edilmiştir — `paymos-easy-digital-downloads.php` eklenti üst bilgisindeki alt sınır
 - Aynı üst bilgide zorunlu eklenti olarak tanımlanan Easy Digital Downloads. Bu ağ geçidi EDD 3.x sipariş modeline yazar
 - OpenSSL destekli PHP 7.4 veya üzeri — kimlik bilgileri AES-256-GCM ile şifrelenir
 - İnternetten erişilebilir bir HTTPS sitesi. Webhook kendi alan adınızda bir REST rotası olarak çalışır; bildirimler asla loopback, özel veya link-local adreslere gönderilmez

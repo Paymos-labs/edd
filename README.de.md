@@ -9,7 +9,7 @@ Offizielles Paymos-Zahlungsgateway für Easy Digital Downloads. Käufer wählen 
 
 ## Voraussetzungen
 
-- WordPress 6.5 oder neuer, getestet bis 7.0 — die Mindestanforderung im Plugin-Header von `paymos-easy-digital-downloads.php`
+- WordPress 6.5 oder neuer, getestet bis 7.2 — die Mindestanforderung im Plugin-Header von `paymos-easy-digital-downloads.php`
 - Easy Digital Downloads, in diesem Header als erforderliches Plugin deklariert. Das Gateway schreibt in das Bestellmodell von EDD 3.x
 - PHP 7.4 oder neuer mit OpenSSL — Zugangsdaten werden mit AES-256-GCM verschlüsselt gespeichert
 - Eine öffentlich erreichbare HTTPS-Website. Der Webhook ist eine REST-Route auf Ihrer eigenen Domain; Zustellungen erfolgen niemals an Loopback-, private oder Link-Local-Adressen

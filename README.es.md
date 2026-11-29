@@ -9,7 +9,7 @@ Pasarela oficial de Paymos para Easy Digital Downloads. El comprador la seleccio
 
 ## Requisitos
 
-- WordPress 6.5 o superior, probado hasta 7.0 — el mínimo declarado en la cabecera del plugin `paymos-easy-digital-downloads.php`
+- WordPress 6.5 o superior, probado hasta 7.2 — el mínimo declarado en la cabecera del plugin `paymos-easy-digital-downloads.php`
 - Easy Digital Downloads, declarado en esa misma cabecera como plugin obligatorio. El modelo de pedidos en el que escribe esta pasarela corresponde a EDD 3.x
 - PHP 7.4 o superior con OpenSSL — las credenciales se sellan con AES-256-GCM
 - Un sitio HTTPS accesible públicamente. El webhook es una ruta REST en su propio dominio y las entregas nunca se envían a direcciones loopback, privadas ni link-local

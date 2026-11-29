@@ -2,9 +2,9 @@
 Contributors: paymos
 Tags: payments, stablecoin, usdt, usdc, easy digital downloads
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.8.10
+Stable tag: 1.9.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -46,6 +46,9 @@ In a non-autoloaded WordPress option encrypted with AES-256-GCM using installati
 
 == Changelog ==
 
+= 1.9.0 =
+* feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6
+
 = 1.8.10 =
 * fix(edd): require php-sdk ^1.12.0 for the refund re-read store
 
@@ -82,11 +85,5 @@ Fixed:
 * chore: rebuild canonical CMS package
 
 = 1.8.2 =
-* chore: rebuild canonical CMS package
-
-= 1.8.1 =
-* fix(checkout): enforce PHP SDK compatibility across CMS packages
-* refactor(checkout): remove product images from invoice products
-* chore: bundle Paymos PHP SDK v1.11.1
 * chore: rebuild canonical CMS package
 
