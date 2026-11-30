@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.9.2
+Stable tag: 1.9.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -46,6 +46,9 @@ In a non-autoloaded WordPress option encrypted with AES-256-GCM using installati
 
 == Changelog ==
 
+= 1.9.3 =
+* chore: rebuild canonical CMS package
+
 = 1.9.2 =
 * chore: bundle Paymos PHP SDK v1.13.2
 * chore: rebuild canonical CMS package
@@ -85,9 +88,5 @@ Fixed:
 
 = 1.8.5 =
 * chore: bundle Paymos PHP SDK v1.13.0
-* chore: rebuild canonical CMS package
-
-= 1.8.4 =
-* fix(plugins,sdk,ci): fix PrestaShop/Shopware6/CMS locale & scalar bugs, Python webhook digits, atomic mirror pushes, token redaction, and release CI reliability (BUG-1434..1437, BUG-1461..1467, BUG-1478..1481)
 * chore: rebuild canonical CMS package
 
