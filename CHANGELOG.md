@@ -8,6 +8,11 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-11-30
+
+- chore: bundle Paymos PHP SDK v1.13.2
+- chore: rebuild canonical CMS package
+
 ## [1.9.1] - 2026-11-29
 
 - fix(edd): guard Reflection::setAccessible in tests for PHP 8.5/8.6
