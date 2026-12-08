@@ -358,3 +358,42 @@ function test_edd_connect_enqueue_assets_is_scoped_to_paymos_gateway_settings_ta
         $_GET = $originalGet;
     }
 }
+
+function test_edd_connect_lost_connected_response_recovers_via_secret_free_receipt_bug1180()
+{
+    paymos_edd_reset_test_state();
+    $flowA = ConnectStateStore::save(paymos_edd_connect_state());
+    $_POST = array('flow_id' => $flowA);
+    $credentials = paymos_edd_credentials();
+    $GLOBALS['paymos_edd_remote_handler'] = static function () use ($credentials) {
+        return array('response' => array('code' => 200), 'headers' => array(),
+            'body' => json_encode(array('paymos_config' => array(
+                'plugin' => 'easy-digital-downloads',
+                'source_url' => rtrim(home_url('/'), '/'),
+                'environments' => $credentials,
+            ))));
+    };
+    PaymosEasyDigitalDownloads\ConnectController::poll();
+    assertSameValue('connected', $GLOBALS['paymos_edd_refund_json']['data']['status'], 'First poll completes flow A.');
+
+    $receipt = get_option(ConnectStateStore::RECEIPT_OPTION_KEY, array());
+    assertSameValue($flowA, $receipt['flow_id'], 'Receipt must record exact completed flow_id.');
+    assertTrueValue(!isset($receipt['credentials']), 'Receipt must never store credentials.');
+
+    // Retried poll for same flow_id recovers connected without re-polling Paymos.
+    $GLOBALS['paymos_edd_http_requests'] = array();
+    $_POST = array('flow_id' => $flowA);
+    PaymosEasyDigitalDownloads\ConnectController::poll();
+    assertSameValue(array(), $GLOBALS['paymos_edd_http_requests'], 'Receipt recovery must not hit Paymos again.');
+    assertSameValue('connected', $GLOBALS['paymos_edd_refund_json']['data']['status'], 'Retried poll must receive connected.');
+
+    // Unrelated flow_id must still fail.
+    $_POST = array('flow_id' => str_repeat('c', 32));
+    PaymosEasyDigitalDownloads\ConnectController::poll();
+    assertSameValue(false, $GLOBALS['paymos_edd_refund_json']['success'], 'Foreign flow_id must fail even when credentials exist.');
+
+    // New flow clears previous receipt.
+    $flowB = ConnectStateStore::save(paymos_edd_connect_state());
+    assertTrueValue(!ConnectStateStore::isCompleted($flowA), 'New flow start must clear old receipt.');
+    assertSameValue($flowB, ConnectStateStore::load()['flow_id'], 'New flow must be active.');
+}

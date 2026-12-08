@@ -4,7 +4,7 @@ defined('WP_UNINSTALL_PLUGIN') || exit;
 
 $paymos_edd_cleanup = static function () {
     global $wpdb;
-    foreach (array('paymos_edd_credentials_v1', 'paymos_edd_connect_state_v1', 'paymos_edd_event_schema_version') as $option) {
+    foreach (array('paymos_edd_credentials_v1', 'paymos_edd_connect_state_v1', 'paymos_edd_connect_receipt_v1', 'paymos_edd_event_schema_version') as $option) {
         delete_option($option);
     }
     $settings = get_option('edd_settings', array());
