@@ -110,13 +110,16 @@ final class ConnectController
                     // Paymos answered for good: end the request and show its reason.
                     try { ConnectStateStore::clear($flowId); } catch (\Throwable $cleanupError) { /* Preserve the original failure. */ }
                     Logger::error('Paymos connection failed: ' . $exception->getMessage());
-                    wp_send_json_error(array('message' => $exception->getMessage()), 400);
+                    wp_send_json_error(array('message' => self::safeConnectError($exception)), 400);
                     return;
                 }
                 // A network or server failure says nothing about the device code: keep the request
                 // and let the page poll again until Paymos answers or the request expires locally.
                 Logger::error('Paymos connection poll failed, retrying: ' . $exception->getMessage());
-                wp_send_json_success(array('status' => 'retry', 'message' => $exception->getMessage()));
+                wp_send_json_success(array(
+                    'status' => 'retry',
+                    'message' => __('Temporary error while checking Paymos connection. Retrying…', 'paymos-easy-digital-downloads'),
+                ));
                 return;
             }
             if ($result['status'] === 'connected') {
@@ -152,6 +155,33 @@ final class ConnectController
         if (!current_user_can('manage_shop_settings')) {
             wp_send_json_error(array('message' => __('Access denied.', 'paymos-easy-digital-downloads')), 403);
         }
+    }
+
+    private static function safeConnectError(\Throwable $exception)
+    {
+        $fallback = __('Paymos connection failed.', 'paymos-easy-digital-downloads');
+        if (!$exception instanceof \RuntimeException && !$exception instanceof \InvalidArgumentException) {
+            return $fallback;
+        }
+
+        $message = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $exception->getMessage()));
+        $allowedExact = array(
+            'Paymos returned no CMS configuration.',
+            'Paymos returned an invalid CMS configuration.',
+            'Paymos connection failed.',
+            'Paymos device code is required.',
+        );
+        if (in_array($message, $allowedExact, true)) {
+            return $message;
+        }
+        if (strpos($message, 'Paymos connection failed: ') === 0) {
+            $detail = trim(substr($message, strlen('Paymos connection failed: ')));
+            if ($detail !== '' && strlen($detail) <= 240) {
+                return 'Paymos connection failed: ' . $detail;
+            }
+        }
+
+        return $fallback;
     }
 
     /**

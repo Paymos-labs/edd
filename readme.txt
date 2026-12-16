@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.9.4
+Stable tag: 1.9.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -45,6 +45,9 @@ No. Every merchant downloads the same public package.
 In a non-autoloaded WordPress option encrypted with AES-256-GCM using installation security salts.
 
 == Changelog ==
+
+= 1.9.5 =
+* fix(plugins): sanitize raw exception messages in legacy CMS HTTP controllers and promote addons.ddev.com LIVE
 
 = 1.9.4 =
 * fix(wave4b1): connect poll recovery, SDK redirect/HTTPS/cursor-cycle guards, release provenance & ops docs (BUG-1180, BUG-1215, BUG-1216, BUG-1226)
@@ -87,7 +90,4 @@ Fixed:
 = 1.8.7 =
 * docs(plugins): add 6-language READMEs (EN/zh-CN/ru/es/de/tr) and YouTube walkthrough previews across all 25 Paymos-labs repos
 * chore: bundle Paymos PHP SDK v1.13.0
-
-= 1.8.6 =
-* chore: rebuild canonical CMS package
 

@@ -55,8 +55,8 @@ function test_edd_r31_connect_stale_poll_cannot_clear_or_install_credentials()
         assertSameValue('device-B', ConnectStateStore::load()['device_code'], 'B keeps its device code.');
         assertSameValue($original, PaymosEasyDigitalDownloads\CredentialStore::load(), 'Stale success must not install A credentials.');
         if ($result === 'transport') {
-            assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'connection lost'), 'status' => null),
-                $GLOBALS['paymos_edd_refund_json'], 'A lost connection must ask the page to poll again.');
+            assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'Temporary error while checking Paymos connection. Retrying…'), 'status' => null),
+                $GLOBALS['paymos_edd_refund_json'], 'A lost connection must ask the page to poll again without leaking raw exception details.');
         } else {
             assertSameValue(false, $GLOBALS['paymos_edd_refund_json']['success'], 'Stale poll must report failure.');
         }
@@ -72,8 +72,8 @@ function test_edd_connect_transport_error_keeps_the_flow()
     $GLOBALS['paymos_edd_remote_handler'] = static function () { throw new RuntimeException('connection lost'); };
     PaymosEasyDigitalDownloads\ConnectController::poll();
     assertSameValue(1, count($GLOBALS['paymos_edd_http_requests']), 'The poll must reach Paymos once.');
-    assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'connection lost'), 'status' => null),
-        $GLOBALS['paymos_edd_refund_json'], 'A transport error must ask the page to poll again with its reason.');
+    assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'Temporary error while checking Paymos connection. Retrying…'), 'status' => null),
+        $GLOBALS['paymos_edd_refund_json'], 'A transport error must ask the page to poll again with a safe retry message.');
     assertSameValue($flow, ConnectStateStore::load()['flow_id'], 'A transport error must keep the connection request.');
     assertSameValue('device-A', ConnectStateStore::load()['device_code'], 'The same device code is polled again.');
 }
