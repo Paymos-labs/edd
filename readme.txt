@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.9.6
+Stable tag: 1.9.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -46,6 +46,9 @@ In a non-autoloaded WordPress option encrypted with AES-256-GCM using installati
 
 == Changelog ==
 
+= 1.9.7 =
+* chore: bundle Paymos PHP SDK v1.14.0
+
 = 1.9.6 =
 * chore: bundle Paymos PHP SDK v1.13.4
 
@@ -86,7 +89,4 @@ Fixed:
 * **Connect hid a definitive refusal behind "retry" (`ConnectController`):** Any error while polling Paymos Connect, including the server's own refusal (for example the limit of 10 webhook endpoints) or a success without a usable configuration, was answered as `retry`, so the page polled until the request expired and the reason was lost. Only network failures, 408, 429 and 5xx are retried now; any other answer ends the request and shows its reason.
 * **Item price with a long tail on some hosts (`Gateway`):** A float item price was formatted with `json_encode()`, which follows `serialize_precision`; on hosts that keep the legacy value 17, `19.99` reached checkout as `19.989999999999998`. The price is now formatted to its shortest exact decimal regardless of that setting and the locale.
 * **Accepted refund stuck after a temporary read failure (`RefundIntentStore`):** When the server accepted the refund but the read right after it answered a temporary 401/403/404, the refund stayed in `refund_read_unavailable` for good. The store now keeps the unverified withdrawal id (`RefundCandidateStoreInterface`), so the next check reads it again and records the refund in EDD.
-
-= 1.8.8 =
-* chore: rebuild canonical CMS package
 

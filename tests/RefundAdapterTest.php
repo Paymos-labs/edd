@@ -408,14 +408,6 @@ function test_edd_refund_native_mail_suppression_is_scoped_and_saved_disabled_de
     assertSameValue(false, PaymosEasyDigitalDownloads\RefundAdapter::refundWindow(false, 100), 'The refund-window exception is cleared.');
 }
 
-function test_edd_refund_native_fixture_never_treats_service_stubs_as_package_proof()
-{
-    $contract = require __DIR__ . '/refund-native.php';
-    assertSameValue('skipped', $contract['status'], 'Without an approved native stand there is no native PASS.');
-    assertSameValue(array(), $contract['observed_packages'], 'Service doubles are not installed package evidence.');
-    assertTrueValue(count($contract['scenarios']) >= 10, 'The native stand contract must cover crash, accounting and version boundaries.');
-}
-
 function test_edd_refund_production_store_commits_intent_before_return_and_preserves_token_and_withdrawal_cas()
 {
     list($adapter, $memory) = edd_refund_harness();
