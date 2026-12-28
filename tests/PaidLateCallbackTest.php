@@ -17,6 +17,7 @@ function edd_paid_late_event($eventId)
         'data' => array(
             'invoice_id' => 'inv_late_1',
             'status' => 'expired',
+            'is_test' => true,
             'paid_late_at' => 1777978800,
             'order' => array('external_id' => 'edd_4242_0', 'amount' => '100.00', 'currency' => 'USD'),
         ),
@@ -28,6 +29,7 @@ function test_edd_paid_late_notes_once_and_changes_nothing()
     paymos_edd_reset_test_state();
     $paymentId = 4242;
     $GLOBALS['paymos_edd_payments'][$paymentId] = array('id'=>$paymentId, 'status'=>'pending', 'gateway'=>'paymos');
+    $GLOBALS['paymos_edd_payment_meta'][$paymentId]['_paymos_environment'] = 'sandbox';
     $GLOBALS['paymos_edd_payment_meta'][$paymentId]['_paymos_last_status'] = 'expired';
 
     (new PaymentMapper())->apply($paymentId, edd_paid_late_event('evt_late_1'));
@@ -44,6 +46,7 @@ function test_edd_paid_late_sequential_duplicate_is_silent()
     paymos_edd_reset_test_state();
     $paymentId = 4242;
     $GLOBALS['paymos_edd_payments'][$paymentId] = array('id'=>$paymentId, 'status'=>'pending', 'gateway'=>'paymos');
+    $GLOBALS['paymos_edd_payment_meta'][$paymentId]['_paymos_environment'] = 'sandbox';
     $GLOBALS['paymos_edd_payment_meta'][$paymentId]['_paymos_last_status'] = 'expired';
     $mapper = new PaymentMapper();
 

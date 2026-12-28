@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosEasyDigitalDownloads;
 
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
 
@@ -42,6 +43,40 @@ final class PaymentMapper
         $status = isset($event['data']['status']) && is_scalar($event['data']['status']) ? (string) $event['data']['status'] : null;
         $action = StatusMapper::invoiceAction($eventType, $status);
 
+        // invoice-late-payment: money crossed the invoice's total AFTER it closed. One native note,
+        // idempotent per invoice, BEFORE the final-status and environment guards below (a late event
+        // arrives after a terminal status by definition). No status, stock or money action.
+        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
+            $this->addPaidLateNote($paymentId, $event);
+            return;
+        }
+
+        $envMismatch = $this->environmentMismatch($paymentId, $event);
+        if ($envMismatch !== null) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !PaymentRepository::isProtected($paymentId)) {
+                $invoiceId = $this->fallbackTransactionId($event);
+                $markerKey = '_paymos_env_mismatch_noted';
+                $expectedMarker = $invoiceId . ':' . $envMismatch['attempt'] . ':' . $envMismatch['active'];
+                $lock->assertOwned();
+                PaymentRepository::updateMeta($paymentId, '_paymos_env_mismatch', 'yes');
+                if (PaymentRepository::getMeta($paymentId, $markerKey) !== $expectedMarker) {
+                    PaymentRepository::insertNote(
+                        $paymentId,
+                        EnvironmentGuard::mismatchNote($invoiceId, $envMismatch['attempt'], $envMismatch['active'])
+                    );
+                    PaymentRepository::updateMeta($paymentId, $markerKey, $expectedMarker);
+                }
+            }
+
+            Logger::info('Paymos payment mapper blocked mutation due to environment mismatch.', array(
+                'payment_id' => (string) $paymentId,
+                'payment_environment' => $envMismatch['attempt'],
+                'active_mode' => $envMismatch['active'],
+                'event_type' => $eventType,
+            ));
+            return;
+        }
+
         // Read before recordEvent(): the status this payment already reached.
         $previousStatus = PaymentRepository::getMeta($paymentId, '_paymos_applied_status');
         if ($previousStatus === '') {
@@ -50,22 +85,12 @@ final class PaymentMapper
             // evidence of observation, not evidence of fulfilled downloads.
             $previousStatus = in_array($legacyStatus, array('underpaid', 'expired', 'cancelled'), true) ? $legacyStatus : '';
         }
-        if ($action !== StatusMapper::ACTION_NOTE_PAID_LATE) {
-            $this->recordEvent($paymentId, $event, $eventType);
-        }
+        $this->recordEvent($paymentId, $event, $eventType);
 
-        if (PaymentRepository::isProtected($paymentId) && $action !== StatusMapper::ACTION_NOTE_PAID_LATE) {
+        if (PaymentRepository::isProtected($paymentId)) {
             if (PaymentRepository::isComplete($paymentId) && $this->wouldRollBackCompletePayment($action)) {
                 PaymentRepository::insertNote($paymentId, __('Payment already complete — later status update from Paymos disregarded.', 'paymos-easy-digital-downloads'));
             }
-            return;
-        }
-
-        // invoice-late-payment: money crossed the invoice's total AFTER it closed. One native note,
-        // idempotent per invoice, BEFORE the final-status guard below (a late event arrives after a
-        // terminal status by definition). No status, stock or money action.
-        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
-            $this->addPaidLateNote($paymentId, $event);
             return;
         }
 
@@ -145,6 +170,48 @@ final class PaymentMapper
             $lock->assertOwned();
             $this->recordStatus($paymentId, $event);
         }
+    }
+
+    /**
+     * @param int $paymentId
+     * @param array<string, mixed> $event
+     * @return array{attempt: string, active: string}|null
+     */
+    private function environmentMismatch($paymentId, array $event)
+    {
+        $activeEnv = EnvironmentGuard::normalize(Config::mode());
+        $paymentEnv = PaymentRepository::getMeta($paymentId, '_paymos_environment');
+        $attemptEnv = $paymentEnv;
+
+        $hasEventIsTest = isset($event['data']) && is_array($event['data']) && array_key_exists('is_test', $event['data']);
+        if ($attemptEnv === '' && $hasEventIsTest) {
+            $attemptEnv = is_bool($event['data']['is_test'])
+                ? ($event['data']['is_test'] ? EnvironmentGuard::SANDBOX : EnvironmentGuard::LIVE)
+                : 'invalid';
+        }
+
+        if ($attemptEnv === '') {
+            // Fail closed in live mode when a payment lacks an environment binding.
+            // In sandbox mode, allow isolated PaymentMapper unit fixtures that omit _paymos_environment
+            // (WebhookController always requires a non-empty _paymos_environment).
+            if ($activeEnv !== EnvironmentGuard::SANDBOX) {
+                return array('attempt' => '', 'active' => $activeEnv);
+            }
+            return null;
+        }
+
+        if ($hasEventIsTest && !EnvironmentGuard::matchesIsTest($event['data']['is_test'], $attemptEnv)) {
+            $eventEnv = is_bool($event['data']['is_test'])
+                ? ($event['data']['is_test'] ? EnvironmentGuard::SANDBOX : EnvironmentGuard::LIVE)
+                : 'invalid';
+            return array('attempt' => $eventEnv, 'active' => $activeEnv);
+        }
+
+        if (!EnvironmentGuard::isSettlementAllowed($attemptEnv, $activeEnv)) {
+            return array('attempt' => $attemptEnv, 'active' => $activeEnv);
+        }
+
+        return null;
     }
 
     /**

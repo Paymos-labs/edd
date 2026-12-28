@@ -461,3 +461,229 @@ function test_edd_guards_handle_missing_edd_functions_gracefully()
     assertSameValue('refund_native_form_invalid', $decoded['refund_input'] ?? null, 'Gateway::refund_input must throw RuntimeException rather than fatal when EDD is inactive.');
     assertSameValue(false, $decoded['load_order'] ?? null, 'RefundIntentStore::loadOrder must return false when edd_get_order is unavailable.');
 }
+
+function test_edd_webhook_blocks_sandbox_paid_when_mode_is_live()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_write_generated_config("array(
+        'environments' => array(
+            'sandbox' => array(
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+                'base_url' => 'https://api.paymos.test',
+            ),
+            'live' => array(
+                'api_key' => 'pk_live_456',
+                'api_secret' => 'sk_live_456',
+                'project_id' => 'prj_live_456',
+                'webhook_secret' => 'whsec_live',
+                'base_url' => 'https://api.paymos.test',
+            ),
+        ),
+    )");
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+
+    $GLOBALS['paymos_edd_payments'][100] = array(
+        'id' => 100,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][100] = array(
+        '_paymos_invoice_id' => 'inv_123',
+        '_paymos_external_order_id' => 'edd_100_abc123',
+        '_paymos_environment' => 'sandbox',
+        '_paymos_project_id' => 'prj_123',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+
+    $GLOBALS['paymos_edd_payments'][101] = array(
+        'id' => 101,
+        'price' => '50.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][101] = array(
+        '_paymos_invoice_id' => 'inv_101',
+        '_paymos_external_order_id' => 'edd_101_def456',
+        '_paymos_environment' => 'sandbox',
+        '_paymos_project_id' => 'prj_123',
+        '_paymos_invoice_amount' => '50.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+
+    WebhookController::set_client_factory_for_tests(static function () {
+        return paymos_edd_reverse_verify_client();
+    });
+
+    $body1 = json_encode(paymos_edd_invoice_event('evt_edd_sbx_in_live_1', 'invoice.paid', 'paid'));
+    $res1 = WebhookController::handle(new WP_REST_Request($body1, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body1),
+    )));
+
+    assertSameValue(200, $res1->get_status(), 'Sandbox-in-live mismatch must return non-5xx HTTP 200.');
+    assertSameValue(true, $res1->data['environment_mismatch'] ?? false, 'Response must report environment_mismatch=true.');
+    assertSameValue('pending', edd_get_payment_status(100), 'Sandbox webhook in live mode must NEVER complete EDD payment.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Sandbox webhook in live mode must NEVER call complete.');
+    assertSameValue('yes', $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_env_mismatch'] ?? '', 'Payment meta must record _paymos_env_mismatch=yes.');
+    $notes = $GLOBALS['paymos_edd_payment_notes'][100] ?? array();
+    assertSameValue(1, count($notes), 'Exactly one mismatch note must be recorded.');
+    assertContainsValue('sandbox', $notes[0], 'Mismatch note must mention sandbox.');
+    assertContainsValue('live', $notes[0], 'Mismatch note must mention live.');
+
+    // Distinct second paid_over event must remain idempotent (no duplicate note, still pending).
+    WebhookController::set_client_factory_for_tests(static function () {
+        return paymos_edd_reverse_verify_client(array(
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'status' => 'paid_over',
+            'is_test' => true,
+            'order' => array('external_id' => 'edd_100_abc123', 'amount' => '100', 'currency' => 'USD'),
+        ));
+    });
+    $body2 = json_encode(paymos_edd_invoice_event('evt_edd_sbx_in_live_2', 'invoice.paid_over', 'paid_over'));
+    $res2 = WebhookController::handle(new WP_REST_Request($body2, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body2),
+    )));
+    assertSameValue(200, $res2->get_status(), 'Repeated cross-env paid_over must return 200.');
+    assertSameValue('pending', edd_get_payment_status(100), 'Payment must remain pending.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Completion count must stay 0.');
+    assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][100] ?? array()), 'Mismatch note must not duplicate.');
+
+    // Non-paid sandbox event (expired) in live mode must NOT change payment status.
+    WebhookController::set_client_factory_for_tests(static function () {
+        return paymos_edd_reverse_verify_client(array(
+            'invoice_id' => 'inv_101',
+            'project_id' => 'prj_123',
+            'status' => 'expired',
+            'is_test' => true,
+            'order' => array('external_id' => 'edd_101_def456', 'amount' => '50.00', 'currency' => 'USD'),
+        ));
+    });
+    $body3 = json_encode(paymos_edd_invoice_event('evt_edd_sbx_in_live_exp', 'invoice.expired', 'expired', array(
+        'data' => array(
+            'invoice_id' => 'inv_101',
+            'order' => array('external_id' => 'edd_101_def456', 'amount' => '50.00', 'currency' => 'USD'),
+        ),
+    )));
+    $res3 = WebhookController::handle(new WP_REST_Request($body3, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body3),
+    )));
+    assertSameValue(200, $res3->get_status(), 'Cross-env non-paid event must return 200.');
+    assertSameValue('pending', edd_get_payment_status(101), 'Cross-env expired event must not mark payment abandoned.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][101] ?? array(), 'Cross-env non-paid event must not add notes.');
+}
+
+function test_edd_webhook_holds_live_paid_when_mode_is_sandbox()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_write_generated_config("array(
+        'environments' => array(
+            'sandbox' => array(
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+                'base_url' => 'https://api.paymos.test',
+            ),
+            'live' => array(
+                'api_key' => 'pk_live_456',
+                'api_secret' => 'sk_live_456',
+                'project_id' => 'prj_live_456',
+                'webhook_secret' => 'whsec_live',
+                'base_url' => 'https://api.paymos.test',
+            ),
+        ),
+    )");
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'sandbox';
+
+    $GLOBALS['paymos_edd_payments'][102] = array(
+        'id' => 102,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][102] = array(
+        '_paymos_invoice_id' => 'inv_live_102',
+        '_paymos_external_order_id' => 'edd_102_live999',
+        '_paymos_environment' => 'live',
+        '_paymos_project_id' => 'prj_live_456',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+
+    WebhookController::set_client_factory_for_tests(static function () {
+        return paymos_edd_reverse_verify_client(array(
+            'invoice_id' => 'inv_live_102',
+            'project_id' => 'prj_live_456',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => array('external_id' => 'edd_102_live999', 'amount' => '100.00', 'currency' => 'USD'),
+        ));
+    });
+
+    $body = json_encode(paymos_edd_invoice_event('evt_edd_live_in_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_102',
+            'project_id' => 'prj_live_456',
+            'is_test' => false,
+            'order' => array('external_id' => 'edd_102_live999', 'amount' => '100.00', 'currency' => 'USD'),
+        ),
+    )));
+    $res = WebhookController::handle(new WP_REST_Request($body, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_live', $body),
+    )));
+
+    assertSameValue(200, $res->get_status(), 'Live-in-sandbox mismatch must return HTTP 200.');
+    assertSameValue(true, $res->data['environment_mismatch'] ?? false, 'Response must report environment_mismatch=true.');
+    assertSameValue('pending', edd_get_payment_status(102), 'Live payment must stay pending while mode is sandbox.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Live-in-sandbox must never complete payment.');
+    assertSameValue('yes', $GLOBALS['paymos_edd_payment_meta'][102]['_paymos_env_mismatch'] ?? '', 'Meta must flag _paymos_env_mismatch=yes.');
+    $notes = $GLOBALS['paymos_edd_payment_notes'][102] ?? array();
+    assertSameValue(1, count($notes), 'Live-in-sandbox must add one review note.');
+    assertContainsValue('live', $notes[0], 'Note must mention live.');
+    assertContainsValue('sandbox', $notes[0], 'Note must mention sandbox.');
+}
+
+function test_edd_webhook_rejects_missing_null_or_non_boolean_is_test()
+{
+    $cases = array(
+        'omitted' => '__omit__',
+        'null' => null,
+        'string_true' => 'true',
+        'int_one' => 1,
+        'wrong_bool' => false,
+    );
+
+    foreach ($cases as $label => $isTestValue) {
+        paymos_edd_reset_test_state();
+        paymos_edd_seed_payment();
+
+        $transport = new Paymos\Http\MockTransport(array());
+        $client = new Paymos\Client(new Paymos\ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test', 30), $transport);
+        WebhookController::set_client_factory_for_tests(static function () use ($client) { return $client; });
+
+        $event = paymos_edd_invoice_event('evt_edd_bad_istest_' . $label, 'invoice.paid', 'paid');
+        if ($isTestValue === '__omit__') {
+            unset($event['data']['is_test']);
+        } else {
+            $event['data']['is_test'] = $isTestValue;
+        }
+        $body = json_encode($event);
+
+        $res = WebhookController::handle(new WP_REST_Request($body, array(
+            'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body),
+        )));
+
+        assertSameValue(400, $res->get_status(), 'Webhook with invalid is_test (' . $label . ') must return 400.');
+        assertSameValue('pending', edd_get_payment_status(100), 'Invalid is_test (' . $label . ') must never complete payment.');
+        assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Invalid is_test (' . $label . ') must trigger zero completions.');
+        assertSameValue(0, count($transport->requests()), 'Invalid is_test (' . $label . ') must make zero API calls.');
+    }
+}

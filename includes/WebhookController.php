@@ -9,6 +9,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Http\RequestDeadline;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
@@ -64,8 +65,11 @@ final class WebhookController
             }
 
             self::assertPayloadEnvironment($event, $environment);
-            self::applyEvent($event, $environment);
+            $outcome = self::applyEvent($event, $environment);
             $eventStore->commit();
+            if ($outcome === 'environment_mismatch') {
+                return new \WP_REST_Response(array('ok' => true, 'environment_mismatch' => true), 200);
+            }
         } catch (DuplicateEventException $e) {
             Logger::info('Paymos duplicate webhook ignored.');
             return new \WP_REST_Response(array('ok' => true, 'duplicate' => true), 200);
@@ -131,12 +135,31 @@ final class WebhookController
                 }
                 $lock->assertOwned();
                 (new PaymentMapper())->apply($paymentId, $event->toArray(), $lock);
-                return;
+                return 'ok';
             }
             self::assertPaymentMatchesEvent($paymentId, $event, $environment, $lock, $deadline);
             self::reverseVerifyTerminalEvent($event, $paymentId, $environment, $deadline);
+
+            $activeMode = Config::mode();
+            $paymentEnv = PaymentRepository::getMeta($paymentId, '_paymos_environment');
+            $isMismatch = !EnvironmentGuard::isSettlementAllowed($paymentEnv, $activeMode)
+                || !EnvironmentGuard::isSettlementAllowed($environment, $activeMode);
+
             $lock->assertOwned();
             (new PaymentMapper())->apply($paymentId, $event->toArray(), $lock);
+
+            if ($isMismatch && StatusMapper::invoiceAction($event->type(), $event->status()) !== StatusMapper::ACTION_NOTE_PAID_LATE) {
+                Logger::info('Paymos EDD webhook blocked due to environment mismatch.', array(
+                    'payment_id' => (string) $paymentId,
+                    'payment_environment' => $paymentEnv,
+                    'webhook_environment' => (string) $environment,
+                    'active_mode' => $activeMode,
+                    'event_type' => $event->type(),
+                ));
+                return 'environment_mismatch';
+            }
+
+            return 'ok';
         } finally {
             $lock->release();
         }
@@ -158,7 +181,8 @@ final class WebhookController
             throw new \RuntimeException('Paymos webhook external id does not match EDD payment.');
         }
         $invoiceId = PaymentRepository::getMeta($paymentId, '_paymos_invoice_id');
-        if ($invoiceId === '' && PaymentRepository::getMeta($paymentId, '_paymos_creation_intent') === 'pending') {
+        if ($invoiceId === '' && PaymentRepository::getMeta($paymentId, '_paymos_creation_intent') === 'pending'
+            && EnvironmentGuard::isSettlementAllowed($paymentEnvironment, Config::mode())) {
             // Recover a lost response using our durable idempotency intent. The
             // callback's invoice ID is never adopted as independent evidence.
             $payload = array(
@@ -190,17 +214,13 @@ final class WebhookController
 
     private static function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
-        }
+        $payload = $event->toArray();
+        $rawIsTest = isset($payload['data']) && is_array($payload['data']) && array_key_exists('is_test', $payload['data'])
+            ? $payload['data']['is_test']
+            : null;
 
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
-        }
-
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+        if (!EnvironmentGuard::matchesIsTest($rawIsTest, $environment)) {
+            throw new \RuntimeException('Paymos webhook payload is_test does not strictly match environment.');
         }
     }
 

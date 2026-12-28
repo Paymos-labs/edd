@@ -121,3 +121,120 @@ function test_edd_payment_mapper_handles_same_status_noop_on_pending_orders()
     PaymosEasyDigitalDownloads\PaymentRepository::updateStatus(4310, 'complete');
     assertSameValue('publish', edd_get_payment_status(4310), 'updateStatus short-circuits when status already matches.');
 }
+
+function test_edd_payment_mapper_blocks_cross_environment_settlement_and_is_idempotent()
+{
+    // Sandbox payment while active mode is live -> never complete, record _paymos_env_mismatch + 1 note.
+    paymos_edd_reset_test_state();
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+    $paymentId = 4320;
+    $GLOBALS['paymos_edd_payments'][$paymentId] = array(
+        'id' => $paymentId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$paymentId] = array(
+        '_paymos_environment' => 'sandbox',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+
+    $paidEvent = array(
+        'event_id' => 'evt_pm_sbx_live_1',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_pm_4320',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    );
+
+    $mapper = new PaymentMapper();
+    $mapper->apply($paymentId, $paidEvent);
+    $mapper->apply($paymentId, $paidEvent);
+
+    assertSameValue('pending', edd_get_payment_status($paymentId), 'PaymentMapper must NEVER complete sandbox payment when active mode is live.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Completion count must stay 0 on environment mismatch.');
+    assertSameValue('yes', edd_get_payment_meta($paymentId, '_paymos_env_mismatch', true), 'Meta must flag _paymos_env_mismatch=yes.');
+    $notes = $GLOBALS['paymos_edd_payment_notes'][$paymentId] ?? array();
+    assertSameValue(1, count($notes), 'Repeated mismatch delivery must keep a single note.');
+    assertContainsValue('sandbox', $notes[0], 'Mismatch note must identify sandbox.');
+    assertContainsValue('live', $notes[0], 'Mismatch note must identify live.');
+
+    // Missing _paymos_environment in live mode also fails closed.
+    $unboundId = 4321;
+    $GLOBALS['paymos_edd_payments'][$unboundId] = array(
+        'id' => $unboundId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$unboundId] = array(
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+    $mapper->apply($unboundId, array(
+        'event_id' => 'evt_pm_unbound',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_pm_4321',
+            'status' => 'paid',
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    assertSameValue('pending', edd_get_payment_status($unboundId), 'Missing environment in live mode must fail closed.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Missing environment in live mode must never complete.');
+
+    // Cross-env non-paid event must not mutate status or add notes.
+    $npId = 4322;
+    $GLOBALS['paymos_edd_payments'][$npId] = array(
+        'id' => $npId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$npId] = array('_paymos_environment' => 'sandbox');
+    $mapper->apply($npId, array(
+        'event_id' => 'evt_pm_np',
+        'event_type' => 'invoice.cancelled',
+        'data' => array('invoice_id' => 'inv_pm_4322', 'status' => 'cancelled', 'is_test' => true),
+    ));
+    assertSameValue('pending', edd_get_payment_status($npId), 'Cross-env cancelled event must not mark payment abandoned.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][$npId] ?? array(), 'Cross-env non-paid event must not add notes.');
+
+    // Live payment while active mode is sandbox -> held pending with mismatch note.
+    paymos_edd_reset_test_state();
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'sandbox';
+    $liveId = 4323;
+    $GLOBALS['paymos_edd_payments'][$liveId] = array(
+        'id' => $liveId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$liveId] = array(
+        '_paymos_environment' => 'live',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+    $mapper->apply($liveId, array(
+        'event_id' => 'evt_pm_live_sbx',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_pm_4323',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    assertSameValue('pending', edd_get_payment_status($liveId), 'Live payment must not auto-complete while active mode is sandbox.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'Completion count must stay 0 for live-in-sandbox.');
+    assertSameValue('yes', edd_get_payment_meta($liveId, '_paymos_env_mismatch', true), 'Live-in-sandbox must set _paymos_env_mismatch=yes.');
+    assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][$liveId] ?? array()), 'Live-in-sandbox must add one review note.');
+}
