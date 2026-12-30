@@ -349,12 +349,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $this->reconcile($intent->operationId());
             return;
         }
-        $this->observeExternal($data['withdrawal_id'], $data['invoice_id'], $environment, $data);
+        $this->observeExternal($data['withdrawal_id'], $data['invoice_id'], $environment, $data, true);
     }
 
-    public function observeExternal(string $id, string $invoiceId, string $environment, array $signal = array()): void
+    public function observeExternal(string $id, string $invoiceId, string $environment, array $signal = array(), bool $ignoreUnknown = false): void
     {
         $ids = $this->store->allForInvoice($invoiceId, $environment);
+        if (count($ids) === 0 && $ignoreUnknown) { return; }
         if (count($ids) !== 1) { throw new \RuntimeException('refund_external_mapping_ambiguous'); }
         $this->store->withPaymentLock((string) $ids[0], function () use ($id, $invoiceId, $environment, $signal) {
             $order = $this->store->loadOrder();

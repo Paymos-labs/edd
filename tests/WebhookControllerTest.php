@@ -687,3 +687,121 @@ function test_edd_webhook_rejects_missing_null_or_non_boolean_is_test()
         assertSameValue(0, count($transport->requests()), 'Invalid is_test (' . $label . ') must make zero API calls.');
     }
 }
+
+function test_edd_b910_webhook_blocks_sandbox_paid_late_when_mode_is_live()
+{
+    paymos_edd_reset_test_state();
+    paymos_edd_write_generated_config("array(
+        'environments' => array(
+            'sandbox' => array(
+                'api_key' => 'pk_test_123',
+                'api_secret' => 'sk_test_123',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox',
+                'base_url' => 'https://api.paymos.test',
+            ),
+            'live' => array(
+                'api_key' => 'pk_live_456',
+                'api_secret' => 'sk_live_456',
+                'project_id' => 'prj_live_456',
+                'webhook_secret' => 'whsec_live',
+                'base_url' => 'https://api.paymos.test',
+            ),
+        ),
+    )");
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+
+    $GLOBALS['paymos_edd_payments'][110] = array(
+        'id' => 110,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'abandoned',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][110] = array(
+        '_paymos_invoice_id' => 'inv_sbx_late_110',
+        '_paymos_external_order_id' => 'edd_110_abc123',
+        '_paymos_environment' => 'sandbox',
+        '_paymos_project_id' => 'prj_123',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+        '_paymos_last_status' => 'expired',
+    );
+
+    $ts = time();
+    $invoiceData = array(
+        'invoice_id' => 'inv_sbx_late_110',
+        'project_id' => 'prj_123',
+        'status' => 'expired',
+        'is_test' => true,
+        'paid_late_at' => $ts,
+        'order' => array('external_id' => 'edd_110_abc123', 'amount' => '100.00', 'currency' => 'USD'),
+    );
+    WebhookController::set_client_factory_for_tests(static function () use ($invoiceData) {
+        return paymos_edd_reverse_verify_client($invoiceData);
+    });
+
+    $body = json_encode(array(
+        'event_id' => 'evt_edd_b910_sbx_late',
+        'event_type' => 'invoice.paid_late',
+        'version' => 1,
+        'occurred_at' => $ts,
+        'data' => $invoiceData,
+    ));
+    $res = WebhookController::handle(new WP_REST_Request($body, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body),
+    )));
+
+    assertSameValue(200, $res->get_status(), 'B9-10: Active sandbox paid_late in live mode must return 200.');
+    assertSameValue(true, $res->data['environment_mismatch'] ?? false, 'B9-10: Response must report environment_mismatch=true.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][110] ?? array(), 'B9-10: Cross-env paid_late must NOT add payment notes.');
+    assertSameValue('', $GLOBALS['paymos_edd_payment_meta'][110]['_paymos_paid_late_note:inv_sbx_late_110'] ?? '', 'B9-10: Cross-env paid_late must NOT persist marker.');
+}
+
+function test_edd_webhook_foreign_refund_returns_200_commits_dedup_and_makes_zero_api_calls()
+{
+    list($adapter, $store, $transport) = edd_refund_harness();
+    $foreignWire = edd_refund_wire('wdl_foreign_http_888', 'full', 'foreign_dash_888', 'completed');
+    $foreignWire['invoice_id'] = 'inv_foreign_http_888';
+
+    $body = json_encode(array(
+        'event_id' => 'evt_edd_foreign_refund_888',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => time(),
+        'data' => $foreignWire,
+    ));
+    $request = new WP_REST_Request($body, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $body),
+    ));
+
+    $first = WebhookController::handle($request, $adapter);
+    assertSameValue(200, $first->get_status(), 'R8-A4-03: foreign refund webhook must return HTTP 200.');
+    assertSameValue(array(), $transport->requests, 'R8-A4-03: foreign refund webhook must make 0 API calls.');
+    assertSameValue(array(), $store->externals, 'R8-A4-03: foreign refund webhook must not save external observations.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'], 'R8-A4-03: foreign refund webhook must not write notes.');
+
+    // Replay proves event deduplication was committed on HTTP 200
+    $second = WebhookController::handle($request, $adapter);
+    assertSameValue(200, $second->get_status(), 'R8-A4-03: replayed foreign refund returns HTTP 200.');
+    assertSameValue(true, $second->data['duplicate'] ?? false, 'R8-A4-03: foreign refund event_id must be committed in EventStore.');
+    assertSameValue(array(), $transport->requests, 'R8-A4-03: duplicate foreign refund must make 0 API calls.');
+
+    // Ambiguous duplicate local mapping (count > 1) still fails with HTTP 400 and does NOT commit dedup
+    $GLOBALS['paymos_edd_payments'][200] = $GLOBALS['paymos_edd_payments'][100];
+    $GLOBALS['paymos_edd_payments'][200]['id'] = 200;
+    $GLOBALS['paymos_edd_payment_meta'][200] = $GLOBALS['paymos_edd_payment_meta'][100];
+    $dupLocalBody = json_encode(array(
+        'event_id' => 'evt_edd_dup_local_refund_889',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => time(),
+        'data' => edd_refund_wire('wdl_dup_local_889', 'overpayment', 'dash_dup_889', 'completed'),
+    ));
+    $dupReq = new WP_REST_Request($dupLocalBody, array(
+        'x-webhook-signature' => paymos_edd_signed_header('whsec_sandbox', $dupLocalBody),
+    ));
+    $dupRes = WebhookController::handle($dupReq, $adapter);
+    assertSameValue(400, $dupRes->get_status(), 'R8-A4-03: ambiguous duplicate local mapping must still fail with HTTP 400.');
+    assertSameValue(array(), $transport->requests, 'R8-A4-03: ambiguous duplicate mapping must make 0 API calls.');
+}

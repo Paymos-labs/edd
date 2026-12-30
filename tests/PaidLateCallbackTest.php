@@ -174,3 +174,23 @@ function test_edd_r31_current_pending_paid_late_rejects_other_recovered_invoice(
     assertSameValue('', PaymosEasyDigitalDownloads\PaymentRepository::getMeta(100, '_paymos_invoice_id'), 'Callback cannot supply a binding.');
     assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][100] ?? array(), 'Rejected current late event adds no note.');
 }
+
+function test_edd_b910_historical_sandbox_paid_late_blocked_in_live_mode()
+{
+    r31_edd_renewed_payment();
+    $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_environment'] = 'live';
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+
+    $event = paymos_edd_invoice_event('evt_b910_edd_hist_sbx_in_live', 'invoice.paid_late', 'expired', array(
+        'data' => array('paid_late_at' => time()),
+    ));
+    PaymosEasyDigitalDownloads\WebhookController::set_client_factory_for_tests(static function () use ($event) {
+        return paymos_edd_reverse_verify_client($event['data']);
+    });
+
+    $res = paymos_edd_deliver($event);
+    assertSameValue(200, $res->get_status(), 'B9-10: Historical sandbox paid_late in live mode must return HTTP 200.');
+    assertSameValue(true, $res->data['environment_mismatch'] ?? false, 'B9-10: Response must report environment_mismatch=true.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][100] ?? array(), 'B9-10: Historical sandbox paid_late must NOT add notes to LIVE payment.');
+    assertSameValue('', PaymosEasyDigitalDownloads\PaymentRepository::getMeta(100, '_paymos_paid_late_note:inv_123'), 'B9-10: Marker must not be written.');
+}

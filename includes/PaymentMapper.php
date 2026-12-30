@@ -43,14 +43,6 @@ final class PaymentMapper
         $status = isset($event['data']['status']) && is_scalar($event['data']['status']) ? (string) $event['data']['status'] : null;
         $action = StatusMapper::invoiceAction($eventType, $status);
 
-        // invoice-late-payment: money crossed the invoice's total AFTER it closed. One native note,
-        // idempotent per invoice, BEFORE the final-status and environment guards below (a late event
-        // arrives after a terminal status by definition). No status, stock or money action.
-        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
-            $this->addPaidLateNote($paymentId, $event);
-            return;
-        }
-
         $envMismatch = $this->environmentMismatch($paymentId, $event);
         if ($envMismatch !== null) {
             if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !PaymentRepository::isProtected($paymentId)) {
@@ -74,6 +66,14 @@ final class PaymentMapper
                 'active_mode' => $envMismatch['active'],
                 'event_type' => $eventType,
             ));
+            return;
+        }
+
+        // invoice-late-payment: money crossed the invoice's total AFTER it closed. One native note,
+        // idempotent per invoice, BEFORE the final-status guard below (a late event arrives after a
+        // terminal status by definition). No status, stock or money action.
+        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
+            $this->addPaidLateNote($paymentId, $event);
             return;
         }
 
@@ -102,6 +102,39 @@ final class PaymentMapper
             Logger::info('Paymos ignored an invoice status that arrived after a final one.', array(
                 'payment_id' => (string) $paymentId,
                 'final_status' => (string) $previousStatus,
+                'event_type' => $eventType,
+            ));
+            return;
+        }
+
+        // Guard native terminal EDD statuses ('abandoned', 'cancelled', 'trash') without
+        // blocking 'failed', which edd_resume_payment uses to resume retried checkouts.
+        $currentStatus = PaymentRepository::status($paymentId);
+        if (in_array($currentStatus, array('abandoned', 'cancelled', 'trash'), true)) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $invoiceId = $this->fallbackTransactionId($event);
+                $marker = '_paymos_terminal_paid_note' . ($invoiceId !== '' ? ':' . $invoiceId : '');
+                if (PaymentRepository::getMeta($paymentId, $marker) === '') {
+                    $lock->assertOwned();
+                    PaymentRepository::insertNote(
+                        $paymentId,
+                        sprintf(
+                            /* translators: 1: current EDD payment status, 2: Paymos invoice identifier */
+                            __('Paymos payment completed for terminal (%1$s) order (invoice %2$s). Status was preserved for manual review.', 'paymos-easy-digital-downloads'),
+                            $currentStatus,
+                            $invoiceId !== '' ? $invoiceId : 'unknown'
+                        )
+                    );
+                    PaymentRepository::updateMeta(
+                        $paymentId,
+                        $marker,
+                        isset($event['event_id']) && is_scalar($event['event_id']) ? (string) $event['event_id'] : '1'
+                    );
+                }
+            }
+            Logger::info('Paymos ignored invoice transition for terminal EDD payment status.', array(
+                'payment_id' => (string) $paymentId,
+                'native_status' => $currentStatus,
                 'event_type' => $eventType,
             ));
             return;

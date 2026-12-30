@@ -238,3 +238,185 @@ function test_edd_payment_mapper_blocks_cross_environment_settlement_and_is_idem
     assertSameValue('yes', edd_get_payment_meta($liveId, '_paymos_env_mismatch', true), 'Live-in-sandbox must set _paymos_env_mismatch=yes.');
     assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][$liveId] ?? array()), 'Live-in-sandbox must add one review note.');
 }
+
+function test_edd_b910_payment_mapper_blocks_cross_env_paid_late_note()
+{
+    paymos_edd_reset_test_state();
+    $GLOBALS['paymos_edd_options']['edd_settings']['paymos_mode'] = 'live';
+    $paymentId = 4330;
+    $GLOBALS['paymos_edd_payments'][$paymentId] = array(
+        'id' => $paymentId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'abandoned',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$paymentId] = array(
+        '_paymos_environment' => 'sandbox',
+        '_paymos_last_status' => 'expired',
+    );
+
+    (new PaymentMapper())->apply($paymentId, array(
+        'event_id' => 'evt_b910_pm_late',
+        'event_type' => 'invoice.paid_late',
+        'data' => array(
+            'invoice_id' => 'inv_b910_4330',
+            'status' => 'expired',
+            'is_test' => true,
+            'paid_late_at' => 1777978800,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][$paymentId] ?? array(), 'B9-10: Cross-env paid_late must not add any payment note.');
+    assertSameValue('', edd_get_payment_meta($paymentId, '_paymos_paid_late_note:inv_b910_4330', true), 'B9-10: Cross-env paid_late must not write marker.');
+    assertSameValue('abandoned', edd_get_payment_status($paymentId), 'B9-10: Payment status must remain untouched.');
+}
+
+function test_edd_r9_a5_02_guards_abandoned_cancelled_trash_without_blocking_failed_resume()
+{
+    $mapper = new PaymentMapper();
+
+    // 1. Native terminal statuses ('abandoned', 'cancelled', 'trash'):
+    //    - non-payment actions skip updateStatus() with zero notes
+    //    - ACTION_PAYMENT_COMPLETE preserves terminal status and records 1 idempotent note keyed by _paymos_terminal_paid_note:{invoiceId}
+    foreach (array('abandoned', 'cancelled', 'trash') as $idx => $terminalStatus) {
+        paymos_edd_reset_test_state();
+        $paymentId = 4400 + ($idx * 10);
+        $GLOBALS['paymos_edd_payments'][$paymentId] = array(
+            'id' => $paymentId,
+            'price' => '100.00',
+            'currency' => 'USD',
+            'status' => $terminalStatus,
+            'gateway' => 'paymos',
+        );
+        $GLOBALS['paymos_edd_payment_meta'][$paymentId] = array(
+            '_paymos_environment' => 'sandbox',
+            '_paymos_invoice_id' => 'inv_term_' . $terminalStatus,
+            '_paymos_invoice_amount' => '100.00',
+            '_paymos_invoice_currency' => 'USD',
+        );
+
+        foreach (array(
+            array('invoice.confirming', 'confirming'),
+            array('invoice.awaiting_payment', 'awaiting_payment'),
+            array('invoice.underpaid_waiting', 'underpaid_waiting'),
+            array('invoice.underpaid', 'underpaid'),
+            array('invoice.expired', 'expired'),
+            array('invoice.cancelled', 'cancelled'),
+        ) as $npIdx => $case) {
+            $mapper->apply($paymentId, array(
+                'event_id' => 'evt_r9a502_np_' . $terminalStatus . '_' . $npIdx,
+                'event_type' => $case[0],
+                'data' => array(
+                    'invoice_id' => 'inv_term_' . $terminalStatus,
+                    'status' => $case[1],
+                    'is_test' => true,
+                ),
+            ));
+            assertSameValue($terminalStatus, edd_get_payment_status($paymentId), 'R9-A5-02: ' . $case[0] . ' must preserve ' . $terminalStatus . '.');
+            assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'][$paymentId] ?? array(), 'R9-A5-02: ' . $case[0] . ' must not add note on ' . $terminalStatus . '.');
+            assertSameValue('', edd_get_payment_meta($paymentId, '_paymos_applied_status', true), 'R9-A5-02: ' . $case[0] . ' must not write applied status on ' . $terminalStatus . '.');
+        }
+
+        // ACTION_PAYMENT_COMPLETE (invoice.paid) -> preserve terminal status, 1 manual-review note, 0 completions
+        $paidEvent = array(
+            'event_id' => 'evt_r9a502_paid_' . $terminalStatus . '_1',
+            'event_type' => 'invoice.paid',
+            'data' => array(
+                'invoice_id' => 'inv_term_' . $terminalStatus,
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => array('amount' => '100.00', 'currency' => 'USD'),
+            ),
+        );
+        $mapper->apply($paymentId, $paidEvent);
+
+        assertSameValue($terminalStatus, edd_get_payment_status($paymentId), 'R9-A5-02: invoice.paid must NOT reopen ' . $terminalStatus . '.');
+        assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'R9-A5-02: invoice.paid must NOT complete ' . $terminalStatus . '.');
+        assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][$paymentId] ?? array()), 'R9-A5-02: invoice.paid must write 1 manual-review note for ' . $terminalStatus . '.');
+        assertSameValue(
+            'evt_r9a502_paid_' . $terminalStatus . '_1',
+            edd_get_payment_meta($paymentId, '_paymos_terminal_paid_note:inv_term_' . $terminalStatus, true),
+            'R9-A5-02: marker must be keyed by _paymos_terminal_paid_note:{invoiceId}.'
+        );
+
+        // Repeat delivery (invoice.paid_over for same invoice) -> strictly idempotent, no second note
+        $paidOverEvent = $paidEvent;
+        $paidOverEvent['event_id'] = 'evt_r9a502_paid_' . $terminalStatus . '_2';
+        $paidOverEvent['event_type'] = 'invoice.paid_over';
+        $paidOverEvent['data']['status'] = 'paid_over';
+        $mapper->apply($paymentId, $paidOverEvent);
+
+        assertSameValue($terminalStatus, edd_get_payment_status($paymentId), 'R9-A5-02: repeat paid_over must preserve ' . $terminalStatus . '.');
+        assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'R9-A5-02: repeat paid_over must never complete ' . $terminalStatus . '.');
+        assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][$paymentId] ?? array()), 'R9-A5-02: repeat paid_over must NOT duplicate note on ' . $terminalStatus . '.');
+    }
+
+    // 2. Full WebhookController round-trip on an 'abandoned' order returns HTTP 200 without completing.
+    paymos_edd_reset_test_state();
+    paymos_edd_seed_payment();
+    $GLOBALS['paymos_edd_payments'][100]['status'] = 'abandoned';
+    $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_applied_status'] = '';
+    $GLOBALS['paymos_edd_payment_meta'][100]['_paymos_last_status'] = '';
+    $webhookEvent = paymos_edd_invoice_event('evt_r9a502_wh_abandoned', 'invoice.paid', 'paid');
+    PaymosEasyDigitalDownloads\WebhookController::set_client_factory_for_tests(static function () {
+        return paymos_edd_reverse_verify_client();
+    });
+    $whRes = paymos_edd_deliver($webhookEvent);
+    assertSameValue(200, $whRes->get_status(), 'R9-A5-02: webhook paid on abandoned order must return HTTP 200.');
+    assertSameValue('abandoned', edd_get_payment_status(100), 'R9-A5-02: webhook paid must preserve abandoned status.');
+    assertSameValue(0, $GLOBALS['paymos_edd_completion_count'], 'R9-A5-02: webhook paid must never complete abandoned order.');
+    assertSameValue(1, count($GLOBALS['paymos_edd_payment_notes'][100] ?? array()), 'R9-A5-02: webhook paid writes 1 manual-review note.');
+    assertSameValue('evt_r9a502_wh_abandoned', edd_get_payment_meta(100, '_paymos_terminal_paid_note:inv_123', true), 'R9-A5-02: webhook paid records _paymos_terminal_paid_note marker.');
+
+    // 3. CRITICAL: 'failed' MUST NOT be blocked (edd_resume_payment resumes failed orders).
+    paymos_edd_reset_test_state();
+    $failedConfirmId = 4450;
+    $GLOBALS['paymos_edd_payments'][$failedConfirmId] = array(
+        'id' => $failedConfirmId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'failed',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$failedConfirmId] = array(
+        '_paymos_environment' => 'sandbox',
+        '_paymos_invoice_id' => 'inv_resumed_confirm',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+    $mapper->apply($failedConfirmId, array(
+        'event_id' => 'evt_r9a502_failed_confirm',
+        'event_type' => 'invoice.confirming',
+        'data' => array('invoice_id' => 'inv_resumed_confirm', 'status' => 'confirming', 'is_test' => true),
+    ));
+    assertSameValue('pending', edd_get_payment_status($failedConfirmId), 'R9-A5-02: resumed failed order must transition to pending on confirming.');
+
+    $failedPaidId = 4451;
+    $GLOBALS['paymos_edd_payments'][$failedPaidId] = array(
+        'id' => $failedPaidId,
+        'price' => '100.00',
+        'currency' => 'USD',
+        'status' => 'failed',
+        'gateway' => 'paymos',
+    );
+    $GLOBALS['paymos_edd_payment_meta'][$failedPaidId] = array(
+        '_paymos_environment' => 'sandbox',
+        '_paymos_invoice_id' => 'inv_resumed_paid',
+        '_paymos_invoice_amount' => '100.00',
+        '_paymos_invoice_currency' => 'USD',
+    );
+    $mapper->apply($failedPaidId, array(
+        'event_id' => 'evt_r9a502_failed_paid',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_resumed_paid',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    assertSameValue('publish', edd_get_payment_status($failedPaidId), 'R9-A5-02: resumed failed order must still complete to publish on invoice.paid.');
+    assertSameValue(1, $GLOBALS['paymos_edd_completion_count'], 'R9-A5-02: resumed failed order must invoke completion.');
+}

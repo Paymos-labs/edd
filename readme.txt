@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.9.8
+Stable tag: 1.9.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -46,6 +46,11 @@ In a non-autoloaded WordPress option encrypted with AES-256-GCM using installati
 
 == Changelog ==
 
+= 1.9.9 =
+* fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+* chore: bundle Paymos PHP SDK v1.14.2
+* chore: rebuild canonical CMS package
+
 = 1.9.8 =
 * security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages
 * chore: bundle Paymos PHP SDK v1.14.1
@@ -79,10 +84,4 @@ In a non-autoloaded WordPress option encrypted with AES-256-GCM using installati
 
 = 1.9.0 =
 * feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6
-
-= 1.8.10 =
-* fix(edd): require php-sdk ^1.12.0 for the refund re-read store
-
-Fixed:
-* **PHP SDK floor:** `composer.json` now requires `paymos/php-sdk` `^1.12.0`, the first release with `RefundCandidateStoreInterface`; a Composer install can no longer resolve a 1.11.x SDK that lacks it.
 

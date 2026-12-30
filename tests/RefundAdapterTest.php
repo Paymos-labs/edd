@@ -1089,3 +1089,32 @@ function test_edd_refund_panel_renders_external_observations()
     assertContainsValue('This refund needs manual review.', $html, 'Panel must explain why external full refunds block new refund buttons.');
     assertContainsValue('120 USDT/tron', $html, 'Panel must display observed external refund amount and asset.');
 }
+
+function test_edd_refund_callback_ignores_unknown_foreign_invoice_and_rejects_duplicate_local_mapping()
+{
+    // 1. Unknown foreign invoice_id on shared Paymos project -> callback() ignores cleanly with 0 API calls
+    list($adapter, $store, $transport) = edd_refund_harness();
+    $foreignWire = edd_refund_wire('wdl_foreign_edd_1', 'full', 'foreign_store_refund_1', 'completed');
+    $foreignWire['invoice_id'] = 'inv_foreign_edd_999';
+    $adapter->callback($foreignWire, 'sandbox');
+    assertSameValue(array(), $transport->requests, 'R8-A4-03: unknown foreign refund callback must perform 0 API calls.');
+    assertSameValue(array(), $store->externals, 'R8-A4-03: unknown foreign refund must not persist an external observation.');
+    assertSameValue(array(), $GLOBALS['paymos_edd_payment_notes'], 'R8-A4-03: unknown foreign refund must not add payment notes.');
+
+    // Direct observeExternal() without $ignoreUnknown still rejects unknown invoice_id
+    edd_refund_expect_failure(static function () use ($adapter, $foreignWire) {
+        $adapter->observeExternal($foreignWire['withdrawal_id'], $foreignWire['invoice_id'], 'sandbox', $foreignWire);
+    }, 'refund_external_mapping_ambiguous');
+    assertSameValue(array(), $transport->requests, 'Direct observeExternal rejection must perform 0 API calls.');
+
+    // 2. Duplicate local EDD payments mapped to the same invoice_id MUST still throw refund_external_mapping_ambiguous
+    $GLOBALS['paymos_edd_payments'][200] = $GLOBALS['paymos_edd_payments'][100];
+    $GLOBALS['paymos_edd_payments'][200]['id'] = 200;
+    $GLOBALS['paymos_edd_payment_meta'][200] = $GLOBALS['paymos_edd_payment_meta'][100];
+    $localWire = edd_refund_wire('wdl_dup_local_1', 'overpayment', 'dashboard_dup_1', 'completed');
+    edd_refund_expect_failure(static function () use ($adapter, $localWire) {
+        $adapter->callback($localWire, 'sandbox');
+    }, 'refund_external_mapping_ambiguous');
+    assertSameValue(array(), $transport->requests, 'R8-A4-03: ambiguous duplicate local mapping must reject before API calls.');
+    assertSameValue(array(), $store->externals, 'R8-A4-03: ambiguous duplicate local mapping must not persist observation.');
+}
