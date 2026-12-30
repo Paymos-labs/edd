@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/edd-paymos",
-  "source_commit": "8c14df62389a90e4794dd9275c95cfaa5456ffd9",
-  "version": "1.9.10"
+  "source_commit": "1655dd9c0b14d7f08a6651d6570f7da26365f959",
+  "version": "1.9.11"
 }

@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.9.11] - 2026-12-30
+
+- fix(edd): set ReflectionMethod accessible for PHP 7.4 CI
+
 ## [1.9.10] - 2026-12-30
 
 - fix(cms-plugins): align php-sdk floor to ^1.14.2 and add standalone CI to all 11 Tier-1 CMS repos

@@ -8,6 +8,9 @@ function test_edd_refund_preview_without_server_summary_never_invents_remaining_
 {
     list($adapter) = edd_refund_harness();
     $method = new ReflectionMethod($adapter, 'invoiceSummary');
+    if (PHP_VERSION_ID < 80100) {
+        $method->setAccessible(true);
+    }
     foreach (array('paid', 'paid_over') as $status) {
         $invoice = array('status' => $status, 'order' => array('amount' => '100'),
             'payment' => array('paid' => '120', 'currency' => 'USDT', 'network' => 'TRON'));
